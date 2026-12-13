@@ -292,6 +292,7 @@ fn normalize_actual(tokens: Vec<Token>) -> Vec<NormToken> {
     for tok in tokens {
         match tok {
             Token::Character(c) => char_buf.push(c),
+            Token::Characters(s) => char_buf.push_str(&s),
             other => {
                 if !char_buf.is_empty() {
                     out.push(NormToken::Characters(std::mem::take(&mut char_buf)));
@@ -323,7 +324,7 @@ fn normalize_actual(tokens: Vec<Token>) -> Vec<NormToken> {
                     Token::EndTag { name, .. } => out.push(NormToken::EndTag(name)),
                     Token::Comment(c) => out.push(NormToken::Comment(c)),
                     Token::EndOfFile => {}
-                    Token::Character(_) => unreachable!(),
+                    Token::Character(_) | Token::Characters(_) => unreachable!(),
                 }
             }
         }
