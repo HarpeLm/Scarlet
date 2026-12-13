@@ -205,6 +205,27 @@ impl Document {
         }
     }
 
+    /// Supprime tous les enfants d'un nœud.
+    pub fn clear_children(&mut self, parent: NodeId) {
+        let children = std::mem::take(&mut self.nodes[parent.0].children);
+        for child in children {
+            if self.nodes[child.0].parent == Some(parent) {
+                self.nodes[child.0].parent = None;
+            }
+        }
+    }
+
+    /// Clone récursivement tous les enfants de `src` dans `dst_parent`.
+    pub fn clone_children_into(&mut self, src: NodeId, dst_parent: NodeId) {
+        let children = self.nodes[src.0].children.clone();
+        for child in children {
+            let cloned_data = self.nodes[child.0].data.clone();
+            let cloned_id = self.create_node(cloned_data);
+            self.append_child(dst_parent, cloned_id);
+            self.clone_children_into(child, cloned_id);
+        }
+    }
+
     fn detach(&mut self, child: NodeId) {
         if let Some(old_parent) = self.nodes[child.0].parent.take() {
             self.nodes[old_parent.0].children.retain(|&id| id != child);
