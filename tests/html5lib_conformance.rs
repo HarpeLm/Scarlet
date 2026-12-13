@@ -761,4 +761,10 @@ fn run_html5lib_tree_construction_suite() {
     for f in sample_failures.iter().take(15) {
         println!("--- FAIL ---\n{f}");
     }
+    if filter.is_none() {
+        assert!(
+            passed >= 1769,
+            "Tree construction regression: {passed}/{total} passed (expected >= 1769)"
+        );
+    }
 }
