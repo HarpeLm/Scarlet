@@ -7,7 +7,7 @@ pub mod tree_builder;
 
 use dom::{Document, Namespace};
 use encoding::{ByteDecoder, Encoding, decode_html_bytes, detect_bom, prescan_meta_charset};
-use tokenizer::{ParseError, Token, Tokenizer};
+use tokenizer::{ParseError, Tokenizer};
 use tree_builder::TreeBuilder;
 
 /// Parse une chaîne HTML5 complète en un arbre DOM (`Document`) et retourne
@@ -36,7 +36,7 @@ pub fn parse_html_fragment(
 pub struct StreamingHtmlParser {
     sniff_buf: Vec<u8>,
     decoder: Option<ByteDecoder>,
-    tokenizer: Tokenizer,
+    tokenizer: Tokenizer<'static>,
     builder: TreeBuilder,
 }
 
@@ -71,7 +71,7 @@ impl StreamingHtmlParser {
         if let Some(dec) = &mut self.decoder {
             let text = dec.decode_chunk(chunk);
             self.tokenizer.push_str(&text);
-            self.drain_tokens();
+            self.tokenizer.drain(&mut self.builder);
         }
     }
 
@@ -91,18 +91,7 @@ impl StreamingHtmlParser {
             .unwrap_or(Encoding::Utf8);
 
         self.tokenizer.finish();
-        loop {
-            self.tokenizer.allow_cdata = self
-                .builder
-                .adjusted_current_node_ns()
-                .is_some_and(|ns| ns != Namespace::Html);
-            let token = self.tokenizer.next_token();
-            let is_eof = token == Token::EndOfFile;
-            self.builder.feed_token(token, &mut self.tokenizer);
-            if is_eof {
-                break;
-            }
-        }
+        self.tokenizer.run(&mut self.builder);
 
         let mut errors = self.tokenizer.errors;
         errors.extend(self.builder.errors);
@@ -120,24 +109,7 @@ impl StreamingHtmlParser {
         let text = dec.decode_chunk(&buf[start..]);
         self.decoder = Some(dec);
         self.tokenizer.push_str(&text);
-        self.drain_tokens();
-    }
-
-    fn drain_tokens(&mut self) {
-        loop {
-            self.tokenizer.allow_cdata = self
-                .builder
-                .adjusted_current_node_ns()
-                .is_some_and(|ns| ns != Namespace::Html);
-            let Some(token) = self.tokenizer.try_next_token() else {
-                break;
-            };
-            let is_eof = token == Token::EndOfFile;
-            self.builder.feed_token(token, &mut self.tokenizer);
-            if is_eof {
-                break;
-            }
-        }
+        self.tokenizer.drain(&mut self.builder);
     }
 }
 
