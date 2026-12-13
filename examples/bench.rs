@@ -1,5 +1,8 @@
 use std::time::Instant;
 
+use navigateur::css::{Color, Viewport, compute_styles};
+use navigateur::layout::{build_layout_tree, layout_tree};
+use navigateur::paint::{Framebuffer, build_display_list};
 use navigateur::{StreamingHtmlParser, parse_html, parse_html_bytes};
 
 fn main() {
@@ -70,5 +73,67 @@ fn main() {
         total_mb,
         total_mb / elapsed.as_secs_f64(),
         node_count
+    );
+
+    // 4. Pipeline complet CSS Cascade + Layout + Paint (1280x720) sur page ~1000 nœuds
+    let mut styled_page = String::from(
+        r#"<!DOCTYPE html><html><head><style>
+        :root { --bg: #f5f5f5; --accent: #2563eb; }
+        body { margin: 0; background-color: var(--bg); font-size: 16px; }
+        .grid { display: flex; flex-wrap: wrap; gap: 12px; padding: 16px; }
+        .card { width: calc(25% - 12px); padding: 12px; border: 1px solid #d4d4d8; background-color: white; border-radius: 6px; }
+        .card > h3 { color: var(--accent); margin: 0 0 8px 0; }
+        .card p:nth-child(even) { color: #52525b; }
+        </style></head><body><div class="grid">"#,
+    );
+    for i in 0..160 {
+        styled_page.push_str(&format!(
+            "<article class=\"card\"><h3>Carte {i}</h3><p>Texte de rendu Scarlet.</p></article>"
+        ));
+    }
+    styled_page.push_str("</div></body></html>");
+
+    let vp = Viewport {
+        width: 1280.0,
+        height: 720.0,
+    };
+    let (styled_doc, _) = parse_html(&styled_page);
+    let page_nodes = styled_doc.len();
+    let pipe_iters = 50;
+
+    let t_css = Instant::now();
+    let mut last_styled = None;
+    for _ in 0..pipe_iters {
+        last_styled = Some(compute_styles(&styled_doc, vp));
+    }
+    let css_ms = t_css.elapsed().as_secs_f64() * 1000.0 / pipe_iters as f64;
+    let styled_tree = last_styled.unwrap();
+
+    let t_layout = Instant::now();
+    let mut last_layout = None;
+    for _ in 0..pipe_iters {
+        if let Some(mut lb) = build_layout_tree(&styled_doc, &styled_tree) {
+            layout_tree(&mut lb, vp);
+            last_layout = Some(lb);
+        }
+    }
+    let layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0 / pipe_iters as f64;
+    let layout_root = last_layout.unwrap();
+
+    let t_paint = Instant::now();
+    for _ in 0..pipe_iters {
+        let dl = build_display_list(&layout_root);
+        let mut fb = Framebuffer::new(1280, 720, Color::rgb(255, 255, 255));
+        fb.paint(&dl);
+    }
+    let paint_ms = t_paint.elapsed().as_secs_f64() * 1000.0 / pipe_iters as f64;
+
+    println!(
+        "\n--- Pipeline CSS + Layout + Paint ({page_nodes} nœuds, 1280x720) ---\n\
+         CSS Cascade:  {css_ms:.2} ms/page\n\
+         Layout:       {layout_ms:.2} ms/page\n\
+         Paint (CPU):  {paint_ms:.2} ms/page\n\
+         Total:        {:.2} ms/page",
+        css_ms + layout_ms + paint_ms
     );
 }
