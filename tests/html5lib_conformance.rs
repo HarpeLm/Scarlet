@@ -286,13 +286,13 @@ enum NormToken {
     Characters(String),
 }
 
-fn normalize_actual(tok_engine: &Tokenizer, tokens: Vec<Token>) -> Vec<NormToken> {
+fn normalize_actual(tokens: Vec<Token>) -> Vec<NormToken> {
     let mut out = Vec::new();
     let mut char_buf = String::new();
     for tok in tokens {
         match tok {
             Token::Character(c) => char_buf.push(c),
-            Token::CharactersRange(start, end) => char_buf.push_str(tok_engine.slice(start, end)),
+            Token::CharactersRange(_, _) => {}
             other => {
                 if !char_buf.is_empty() {
                     out.push(NormToken::Characters(std::mem::take(&mut char_buf)));
@@ -479,7 +479,7 @@ fn run_html5lib_tokenizer_suite() {
                     tok.set_last_start_tag(last_tag);
                 }
                 let raw_tokens = tok.tokenize_all();
-                let actual = normalize_actual(&tok, raw_tokens);
+                let actual = normalize_actual(raw_tokens);
                 if actual == expected {
                     passed += 1;
                     f_pass += 1;
@@ -604,14 +604,13 @@ fn parse_dat_file(raw: &str) -> Vec<DatCase> {
 
 fn format_doc_dat(doc: &Document, is_fragment: bool) -> String {
     let mut out = String::new();
-    let root_children = &doc.get(doc.root).children;
-    if is_fragment && let Some(&html_id) = root_children.first() {
-        for &child in &doc.get(html_id).children {
+    if is_fragment && let Some(html_id) = doc.first_child(doc.root) {
+        for child in doc.children(html_id) {
             write_dat_node(doc, child, 0, &mut out);
         }
         return out.trim_end_matches('\n').to_string();
     }
-    for &child in root_children {
+    for child in doc.children(doc.root) {
         write_dat_node(doc, child, 0, &mut out);
     }
     out.trim_end_matches('\n').to_string()
@@ -669,16 +668,17 @@ fn write_dat_node(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
             }
             if tag_name == "template" && *namespace == Namespace::Html {
                 let _ = writeln!(out, "| {attr_indent}content");
-                for &child in &node.children {
+                for child in doc.children(id) {
                     write_dat_node(doc, child, depth + 2, out);
                 }
             } else {
-                for &child in &node.children {
+                for child in doc.children(id) {
                     write_dat_node(doc, child, depth + 1, out);
                 }
             }
         }
-        NodeData::Text(t) => {
+        NodeData::Text(span) => {
+            let t = doc.text_slice(*span);
             let _ = writeln!(out, "| {indent}\"{t}\"");
         }
         NodeData::Comment(c) => {
