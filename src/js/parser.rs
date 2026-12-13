@@ -7,12 +7,17 @@ type ParsedParams = (Vec<String>, Option<String>, Vec<Stmt>);
 pub struct JsParser {
     tokens: Vec<JsToken>,
     pos: usize,
+    depth: usize,
 }
 
 impl JsParser {
     pub fn parse(source: &str) -> Result<Program, String> {
         let tokens = JsLexer::tokenize(source)?;
-        let mut parser = Self { tokens, pos: 0 };
+        let mut parser = Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        };
         let mut body = Vec::new();
         while !parser.at_eof() {
             body.push(parser.parse_stmt()?);
@@ -67,7 +72,11 @@ impl JsParser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
-        match self.peek() {
+        if self.depth >= 96 {
+            return Err("profondeur syntaxique maximale dépassée".to_string());
+        }
+        self.depth += 1;
+        let res = match self.peek() {
             JsToken::Semicolon => {
                 self.advance();
                 Ok(Stmt::Empty)
@@ -115,7 +124,9 @@ impl JsParser {
                 self.consume_semicolon_optional();
                 Ok(Stmt::Expr(expr))
             }
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -454,7 +465,7 @@ impl JsParser {
         self.expect(&JsToken::For)?;
         self.expect(&JsToken::LParen)?;
 
-        // Détecter `for (let x of arr)`
+        // Détecter `for (let x of arr)` ou `for (x of arr)`
         if matches!(self.peek(), JsToken::Let | JsToken::Const | JsToken::Var)
             && matches!(self.peek_at(2), JsToken::Of)
         {
@@ -470,6 +481,19 @@ impl JsParser {
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::ForOf {
                 kind,
+                binding,
+                iterable,
+                body,
+            });
+        }
+        if matches!(self.peek(), JsToken::Ident(_)) && matches!(self.peek_at(1), JsToken::Of) {
+            let binding = self.expect_ident()?;
+            self.expect(&JsToken::Of)?;
+            let iterable = self.parse_expr()?;
+            self.expect(&JsToken::RParen)?;
+            let body = Box::new(self.parse_stmt()?);
+            return Ok(Stmt::ForOf {
+                kind: VarKind::Var,
                 binding,
                 iterable,
                 body,
@@ -535,7 +559,13 @@ impl JsParser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assignment()
+        if self.depth >= 96 {
+            return Err("profondeur d'expression maximale dépassée".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_assignment();
+        self.depth -= 1;
+        res
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, String> {
@@ -785,7 +815,11 @@ impl JsParser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        match self.peek() {
+        if self.depth >= 96 {
+            return Err("profondeur unaire maximale dépassée".to_string());
+        }
+        self.depth += 1;
+        let res = match self.peek() {
             JsToken::Plus => {
                 self.advance();
                 Ok(Expr::Unary {
@@ -828,7 +862,9 @@ impl JsParser {
                 self.parse_postfix()
             }
             _ => self.parse_postfix(),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
@@ -934,6 +970,9 @@ impl JsParser {
             JsToken::LBrace => {
                 let mut entries = Vec::new();
                 while !matches!(self.peek(), JsToken::RBrace | JsToken::Eof) {
+                    if matches!(self.peek(), JsToken::Star) {
+                        self.advance();
+                    }
                     let (key_expr, shorthand_ident) = if matches!(self.peek(), JsToken::LBracket) {
                         self.advance();
                         let k = self.parse_assignment()?;
@@ -979,6 +1018,19 @@ impl JsParser {
                     let val = if matches!(self.peek(), JsToken::Colon) {
                         self.advance();
                         self.parse_assignment()?
+                    } else if matches!(self.peek(), JsToken::LParen) {
+                        let (params, rest_param, mut prelude) = self.parse_params()?;
+                        let mut body = self.parse_block()?;
+                        if !prelude.is_empty() {
+                            prelude.append(&mut body);
+                            body = prelude;
+                        }
+                        Expr::Function {
+                            name: shorthand_ident,
+                            params,
+                            rest_param,
+                            body,
+                        }
                     } else if let Some(ident) = shorthand_ident {
                         Expr::Ident(ident)
                     } else {
