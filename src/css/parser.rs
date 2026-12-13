@@ -412,6 +412,9 @@ impl<'a> CssParser<'a> {
                 Some(CssToken::Semicolon) => {
                     self.pos += 1;
                 }
+                Some(CssToken::AtKeyword(_)) => {
+                    self.parse_at_rule();
+                }
                 Some(CssToken::Ident(_)) => {
                     if let Some(decl) = self.parse_declaration() {
                         decls.push(decl);
