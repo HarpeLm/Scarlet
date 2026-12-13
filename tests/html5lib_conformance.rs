@@ -286,13 +286,13 @@ enum NormToken {
     Characters(String),
 }
 
-fn normalize_actual(tokens: Vec<Token>) -> Vec<NormToken> {
+fn normalize_actual(tok_engine: &Tokenizer, tokens: Vec<Token>) -> Vec<NormToken> {
     let mut out = Vec::new();
     let mut char_buf = String::new();
     for tok in tokens {
         match tok {
             Token::Character(c) => char_buf.push(c),
-            Token::Characters(s) => char_buf.push_str(&s),
+            Token::CharactersRange(start, end) => char_buf.push_str(tok_engine.slice(start, end)),
             other => {
                 if !char_buf.is_empty() {
                     out.push(NormToken::Characters(std::mem::take(&mut char_buf)));
@@ -316,15 +316,17 @@ fn normalize_actual(tokens: Vec<Token>) -> Vec<NormToken> {
                         attributes,
                         self_closing,
                     } => {
-                        let mut attrs: Vec<(String, String)> =
-                            attributes.into_iter().map(|a| (a.name, a.value)).collect();
+                        let mut attrs: Vec<(String, String)> = attributes
+                            .into_iter()
+                            .map(|a| (a.name.into_owned(), a.value))
+                            .collect();
                         attrs.sort();
                         out.push(NormToken::StartTag(name, attrs, self_closing));
                     }
                     Token::EndTag { name, .. } => out.push(NormToken::EndTag(name)),
                     Token::Comment(c) => out.push(NormToken::Comment(c)),
                     Token::EndOfFile => {}
-                    Token::Character(_) | Token::Characters(_) => unreachable!(),
+                    Token::Character(_) | Token::CharactersRange(_, _) => unreachable!(),
                 }
             }
         }
@@ -476,7 +478,8 @@ fn run_html5lib_tokenizer_suite() {
                 if let Some(last_tag) = t.get("lastStartTag").and_then(|v| v.as_str()) {
                     tok.set_last_start_tag(last_tag);
                 }
-                let actual = normalize_actual(tok.tokenize_all());
+                let raw_tokens = tok.tokenize_all();
+                let actual = normalize_actual(&tok, raw_tokens);
                 if actual == expected {
                     passed += 1;
                     f_pass += 1;
@@ -654,7 +657,7 @@ fn write_dat_node(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
                     let name = if *namespace != Namespace::Html {
                         adjust_foreign_attr_for_dat(&a.name)
                     } else {
-                        a.name.clone()
+                        a.name.to_string()
                     };
                     (name, a.value.as_str())
                 })
