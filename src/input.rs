@@ -178,6 +178,77 @@ impl InputStream {
         i
     }
 
+    /// Consomme d'un bloc un run ASCII pur (sans `<`, `&`, `\0`, `\n`, ni non-ASCII)
+    /// en utilisant le scan SWAR 8 octets.
+    #[inline]
+    pub fn consume_plain_ascii_run(&mut self) -> Option<&str> {
+        let len = self.scan_plain_ascii_len();
+        if len <= 1 {
+            return None;
+        }
+        let start = self.pos;
+        self.prev_line = self.line;
+        self.prev_col = self.col + len - 1;
+        self.pos += len;
+        self.col += len;
+        self.last_char_len = 1;
+        self.last_was_eof = false;
+        Some(&self.buf[start..self.pos])
+    }
+
+    /// Consomme une tranche ASCII contiguë de nom de balise (tout en minuscules).
+    #[inline]
+    pub fn consume_lowercase_tag_run(&mut self) -> Option<&str> {
+        let bytes = &self.buf.as_bytes()[self.pos..];
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= 0x80
+                || b.is_ascii_uppercase()
+                || matches!(b, b'\t' | b'\n' | 0x0C | b' ' | b'/' | b'>' | 0)
+            {
+                break;
+            }
+            i += 1;
+        }
+        if i <= 1 {
+            return None;
+        }
+        let start = self.pos;
+        self.prev_line = self.line;
+        self.prev_col = self.col + i - 1;
+        self.pos += i;
+        self.col += i;
+        self.last_char_len = 1;
+        self.last_was_eof = false;
+        Some(&self.buf[start..self.pos])
+    }
+
+    /// Consomme une tranche ASCII contiguë de valeur d'attribut entre guillemets doubles.
+    #[inline]
+    pub fn consume_attr_dq_run(&mut self) -> Option<&str> {
+        let bytes = &self.buf.as_bytes()[self.pos..];
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= 0x80 || matches!(b, b'"' | b'&' | 0 | b'\n') {
+                break;
+            }
+            i += 1;
+        }
+        if i <= 1 {
+            return None;
+        }
+        let start = self.pos;
+        self.prev_line = self.line;
+        self.prev_col = self.col + i - 1;
+        self.pos += i;
+        self.col += i;
+        self.last_char_len = 1;
+        self.last_was_eof = false;
+        Some(&self.buf[start..self.pos])
+    }
+
     /// Consomme et retourne le caractère courant en mettant à jour `(line, col)`.
     #[inline]
     pub fn consume(&mut self) -> Option<char> {
