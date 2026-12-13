@@ -109,6 +109,7 @@ impl Compiler {
                     return FunctionProto {
                         name: None,
                         params: Vec::new(),
+                        rest_param: None,
                         chunk: c.chunk,
                     };
                 }
@@ -121,11 +122,17 @@ impl Compiler {
         FunctionProto {
             name: None,
             params: Vec::new(),
+            rest_param: None,
             chunk: c.chunk,
         }
     }
 
-    fn compile_function(name: Option<String>, params: Vec<String>, body: &[Stmt]) -> FunctionProto {
+    fn compile_function(
+        name: Option<String>,
+        params: Vec<String>,
+        rest_param: Option<String>,
+        body: &[Stmt],
+    ) -> FunctionProto {
         let mut c = Self::new();
         for stmt in body {
             if matches!(stmt, Stmt::FunctionDecl { .. }) {
@@ -142,6 +149,7 @@ impl Compiler {
         FunctionProto {
             name,
             params,
+            rest_param,
             chunk: c.chunk,
         }
     }
@@ -308,10 +316,16 @@ impl Compiler {
                     body: Box::new(full_body),
                 });
             }
-            Stmt::FunctionDecl { name, params, body } => {
+            Stmt::FunctionDecl {
+                name,
+                params,
+                rest_param,
+                body,
+            } => {
                 let proto = Rc::new(Self::compile_function(
                     Some(name.clone()),
                     params.clone(),
+                    rest_param.clone(),
                     body,
                 ));
                 let idx = self.chunk.add_const(Constant::Function(proto));
@@ -395,16 +409,31 @@ impl Compiler {
                 self.chunk.emit(OpCode::GetVar(name.clone()));
             }
             Expr::Array(items) => {
-                for item in items {
-                    self.compile_expr(item);
+                if items.iter().any(|e| matches!(e, Expr::Spread(_))) {
+                    self.chunk.emit(OpCode::MakeArray(0));
+                    for item in items {
+                        if let Expr::Spread(inner) = item {
+                            self.compile_expr(inner);
+                            self.chunk.emit(OpCode::ArrayExtend);
+                        } else {
+                            self.compile_expr(item);
+                            self.chunk.emit(OpCode::ArrayPush);
+                        }
+                    }
+                } else {
+                    for item in items {
+                        self.compile_expr(item);
+                    }
+                    self.chunk.emit(OpCode::MakeArray(items.len()));
                 }
-                self.chunk.emit(OpCode::MakeArray(items.len()));
+            }
+            Expr::Spread(inner) => {
+                self.compile_expr(inner);
             }
             Expr::Object(entries) => {
-                for (k, v) in entries {
-                    let idx = self.chunk.add_const(Constant::String(k.clone()));
-                    self.chunk.emit(OpCode::LoadConst(idx));
-                    self.compile_expr(v);
+                for (k_expr, v_expr) in entries {
+                    self.compile_expr(k_expr);
+                    self.compile_expr(v_expr);
                 }
                 self.chunk.emit(OpCode::MakeObject(entries.len()));
             }
@@ -467,6 +496,8 @@ impl Compiler {
                         BinaryOp::Le => OpCode::Le,
                         BinaryOp::Gt => OpCode::Gt,
                         BinaryOp::Ge => OpCode::Ge,
+                        BinaryOp::In => OpCode::In,
+                        BinaryOp::Instanceof => OpCode::Instanceof,
                         BinaryOp::And | BinaryOp::Or | BinaryOp::Nullish => unreachable!(),
                     };
                     self.chunk.emit(code);
@@ -542,13 +573,37 @@ impl Compiler {
                 } else {
                     self.compile_expr(callee);
                 }
-                for a in args {
-                    self.compile_expr(a);
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.chunk.emit(OpCode::MakeArray(0));
+                    for a in args {
+                        if let Expr::Spread(inner) = a {
+                            self.compile_expr(inner);
+                            self.chunk.emit(OpCode::ArrayExtend);
+                        } else {
+                            self.compile_expr(a);
+                            self.chunk.emit(OpCode::ArrayPush);
+                        }
+                    }
+                    self.chunk.emit(OpCode::CallSpread);
+                } else {
+                    for a in args {
+                        self.compile_expr(a);
+                    }
+                    self.chunk.emit(OpCode::Call(args.len()));
                 }
-                self.chunk.emit(OpCode::Call(args.len()));
             }
-            Expr::Function { name, params, body } => {
-                let proto = Rc::new(Self::compile_function(name.clone(), params.clone(), body));
+            Expr::Function {
+                name,
+                params,
+                rest_param,
+                body,
+            } => {
+                let proto = Rc::new(Self::compile_function(
+                    name.clone(),
+                    params.clone(),
+                    rest_param.clone(),
+                    body,
+                ));
                 let idx = self.chunk.add_const(Constant::Function(proto));
                 self.chunk.emit(OpCode::MakeClosure(idx));
             }
@@ -574,6 +629,7 @@ enum NativeTarget {
     ObjectFn(&'static str),
     ArrayStaticFn(&'static str),
     NumberFn(&'static str),
+    FunctionMethod(GcRef, String),
     ArrayMethod(GcRef, String),
     StringMethod(String, String),
     PromiseThen(GcRef),
@@ -1007,6 +1063,56 @@ impl Vm {
                     self.stack.push(JsValue::Bool(a >= b));
                     Ok(())
                 }
+                OpCode::In => {
+                    let obj = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    let key = self
+                        .stack
+                        .pop()
+                        .unwrap_or(JsValue::Undefined)
+                        .to_js_string();
+                    let has = match obj {
+                        JsValue::Object(r) => match self.heap.get(r) {
+                            Some(HeapObject::Object(map))
+                            | Some(HeapObject::Closure { props: map, .. }) => {
+                                map.contains_key(&key)
+                            }
+                            Some(HeapObject::Array(items)) => {
+                                key == "length"
+                                    || key.parse::<usize>().is_ok_and(|i| i < items.len())
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    self.stack.push(JsValue::Bool(has));
+                    Ok(())
+                }
+                OpCode::Instanceof => {
+                    let rhs = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    let lhs = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    let res = match (lhs, rhs) {
+                        (JsValue::Object(lr), rval) => {
+                            let is_arr = matches!(self.heap.get(lr), Some(HeapObject::Array(_)));
+                            let is_fn =
+                                matches!(self.heap.get(lr), Some(HeapObject::Closure { .. }));
+                            if let Some(arr_g) = self.get_global("Array")
+                                && strict_eq(&rval, &arr_g)
+                            {
+                                is_arr
+                            } else if let Some(obj_g) = self.get_global("Object")
+                                && strict_eq(&rval, &obj_g)
+                            {
+                                true
+                            } else {
+                                let _ = is_fn;
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    self.stack.push(JsValue::Bool(res));
+                    Ok(())
+                }
                 OpCode::Jump(target) => {
                     self.frames[frame_idx].ip = target;
                     Ok(())
@@ -1037,6 +1143,34 @@ impl Vm {
                     let items = self.stack.split_off(start);
                     let r = self.heap.alloc(HeapObject::Array(items));
                     self.stack.push(JsValue::Object(r));
+                    Ok(())
+                }
+                OpCode::ArrayPush => {
+                    let val = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    if let Some(&JsValue::Object(r)) = self.stack.last()
+                        && let Some(HeapObject::Array(items)) = self.heap.get_mut(r)
+                    {
+                        items.push(val);
+                    }
+                    Ok(())
+                }
+                OpCode::ArrayExtend => {
+                    let src = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    let extra = match src {
+                        JsValue::Object(sr) => match self.heap.get(sr) {
+                            Some(HeapObject::Array(v)) => v.clone(),
+                            _ => Vec::new(),
+                        },
+                        JsValue::String(s) => {
+                            s.chars().map(|c| JsValue::String(c.to_string())).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if let Some(&JsValue::Object(r)) = self.stack.last()
+                        && let Some(HeapObject::Array(items)) = self.heap.get_mut(r)
+                    {
+                        items.extend(extra);
+                    }
                     Ok(())
                 }
                 OpCode::MakeObject(len) => {
@@ -1086,6 +1220,18 @@ impl Vm {
                     let callee = self.stack.pop().unwrap_or(JsValue::Undefined);
                     self.invoke(callee, args, host)
                 }
+                OpCode::CallSpread => {
+                    let args_val = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    let callee = self.stack.pop().unwrap_or(JsValue::Undefined);
+                    let args = match args_val {
+                        JsValue::Object(r) => match self.heap.get(r) {
+                            Some(HeapObject::Array(v)) => v.clone(),
+                            _ => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    };
+                    self.invoke(callee, args, host)
+                }
                 OpCode::Return => {
                     let ret = self.stack.pop().unwrap_or(JsValue::Undefined);
                     let frame = self.frames.pop().unwrap();
@@ -1103,7 +1249,26 @@ impl Vm {
                 }
                 OpCode::Throw => {
                     let err_val = self.stack.pop().unwrap_or(JsValue::Undefined);
-                    Err(err_val.to_js_string())
+                    let msg = match err_val {
+                        JsValue::Object(r) => match self.heap.get(r) {
+                            Some(HeapObject::Object(map)) => {
+                                let name = map
+                                    .get("name")
+                                    .map_or("Error".to_string(), JsValue::to_js_string);
+                                let m = map
+                                    .get("message")
+                                    .map_or(String::new(), JsValue::to_js_string);
+                                if m.is_empty() {
+                                    name
+                                } else {
+                                    format!("{name}: {m}")
+                                }
+                            }
+                            _ => err_val.to_js_string(),
+                        },
+                        _ => err_val.to_js_string(),
+                    };
+                    Err(msg)
                 }
             })();
 
@@ -1188,8 +1353,21 @@ impl Vm {
                 _ => Ok(JsValue::Undefined),
             },
             JsValue::Object(r) => match self.heap.get(r).cloned() {
-                Some(HeapObject::Object(map)) | Some(HeapObject::Closure { props: map, .. }) => {
+                Some(HeapObject::Object(map)) => {
                     Ok(map.get(&key).cloned().unwrap_or(JsValue::Undefined))
+                }
+                Some(HeapObject::Closure { proto, props, .. }) => {
+                    if let Some(v) = props.get(&key) {
+                        return Ok(v.clone());
+                    }
+                    match key.as_str() {
+                        "length" => Ok(JsValue::Number(proto.params.len() as f64)),
+                        "name" => Ok(JsValue::String(proto.name.clone().unwrap_or_default())),
+                        "call" | "apply" => {
+                            Ok(self.alloc_native(NativeTarget::FunctionMethod(r, key)))
+                        }
+                        _ => Ok(JsValue::Undefined),
+                    }
                 }
                 Some(HeapObject::Array(items)) => {
                     if key == "length" {
@@ -1280,6 +1458,15 @@ impl Vm {
                                 param.clone(),
                                 args.get(i).cloned().unwrap_or(JsValue::Undefined),
                             );
+                        }
+                        if let Some(rest_name) = &proto.rest_param {
+                            let rest_items = if args.len() > proto.params.len() {
+                                args[proto.params.len()..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let rest_arr = self.heap.alloc(HeapObject::Array(rest_items));
+                            vars.insert(rest_name.clone(), JsValue::Object(rest_arr));
                         }
                         let call_env = self.heap.alloc(HeapObject::Env {
                             vars,
@@ -1454,6 +1641,38 @@ impl Vm {
                     }
                     Ok(args.into_iter().next().unwrap_or(JsValue::Undefined))
                 }
+                "getOwnPropertyDescriptor" => {
+                    if let (Some(JsValue::Object(obj_ref)), Some(prop)) =
+                        (args.first(), args.get(1))
+                    {
+                        let key = prop.to_js_string();
+                        let val_opt = match self.heap.get(*obj_ref) {
+                            Some(HeapObject::Object(map))
+                            | Some(HeapObject::Closure { props: map, .. }) => {
+                                map.get(&key).cloned()
+                            }
+                            Some(HeapObject::Array(items)) => {
+                                if key == "length" {
+                                    Some(JsValue::Number(items.len() as f64))
+                                } else {
+                                    key.parse::<usize>()
+                                        .ok()
+                                        .and_then(|i| items.get(i).cloned())
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(val) = val_opt {
+                            let mut desc = HashMap::new();
+                            desc.insert("value".to_string(), val);
+                            desc.insert("writable".to_string(), JsValue::Bool(true));
+                            desc.insert("enumerable".to_string(), JsValue::Bool(true));
+                            desc.insert("configurable".to_string(), JsValue::Bool(true));
+                            return Ok(JsValue::Object(self.heap.alloc(HeapObject::Object(desc))));
+                        }
+                    }
+                    Ok(JsValue::Undefined)
+                }
                 "__call" => {
                     if let Some(v) = args.into_iter().next()
                         && !v.is_nullish()
@@ -1467,6 +1686,38 @@ impl Vm {
                 _ => Ok(JsValue::Undefined),
             },
             NativeTarget::ArrayStaticFn(name) => match name {
+                "getOwnPropertyDescriptor" => {
+                    if let (Some(JsValue::Object(obj_ref)), Some(prop)) =
+                        (args.first(), args.get(1))
+                    {
+                        let key = prop.to_js_string();
+                        let val_opt = match self.heap.get(*obj_ref) {
+                            Some(HeapObject::Object(map))
+                            | Some(HeapObject::Closure { props: map, .. }) => {
+                                map.get(&key).cloned()
+                            }
+                            Some(HeapObject::Array(items)) => {
+                                if key == "length" {
+                                    Some(JsValue::Number(items.len() as f64))
+                                } else {
+                                    key.parse::<usize>()
+                                        .ok()
+                                        .and_then(|i| items.get(i).cloned())
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(val) = val_opt {
+                            let mut desc = HashMap::new();
+                            desc.insert("value".to_string(), val);
+                            desc.insert("writable".to_string(), JsValue::Bool(true));
+                            desc.insert("enumerable".to_string(), JsValue::Bool(true));
+                            desc.insert("configurable".to_string(), JsValue::Bool(true));
+                            return Ok(JsValue::Object(self.heap.alloc(HeapObject::Object(desc))));
+                        }
+                    }
+                    Ok(JsValue::Undefined)
+                }
                 "__call" => {
                     let items = if args.len() == 1
                         && let Some(JsValue::Number(n)) = args.first()
@@ -1512,6 +1763,27 @@ impl Vm {
                 "isFinite" => Ok(JsValue::Bool(
                     matches!(args.first(), Some(JsValue::Number(n)) if n.is_finite()),
                 )),
+                _ => Ok(JsValue::Undefined),
+            },
+            NativeTarget::FunctionMethod(fn_ref, method) => match method.as_str() {
+                "call" => {
+                    let call_args = if args.len() > 1 {
+                        args[1..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.call_value(JsValue::Object(fn_ref), call_args, host)
+                }
+                "apply" => {
+                    let call_args = match args.get(1) {
+                        Some(JsValue::Object(ar)) => match self.heap.get(*ar) {
+                            Some(HeapObject::Array(v)) => v.clone(),
+                            _ => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    };
+                    self.call_value(JsValue::Object(fn_ref), call_args, host)
+                }
                 _ => Ok(JsValue::Undefined),
             },
             NativeTarget::PromiseResolve => {
