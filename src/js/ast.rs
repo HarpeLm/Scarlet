@@ -29,6 +29,8 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+    In,
+    Instanceof,
     And,
     Or,
     Nullish,
@@ -52,7 +54,8 @@ pub enum Expr {
     Undefined,
     Ident(String),
     Array(Vec<Expr>),
-    Object(Vec<(String, Expr)>),
+    Spread(Box<Expr>),
+    Object(Vec<(Expr, Expr)>),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -93,6 +96,7 @@ pub enum Expr {
     Function {
         name: Option<String>,
         params: Vec<String>,
+        rest_param: Option<String>,
         body: Vec<Stmt>,
     },
 }
@@ -131,6 +135,7 @@ pub enum Stmt {
     FunctionDecl {
         name: String,
         params: Vec<String>,
+        rest_param: Option<String>,
         body: Vec<Stmt>,
     },
     Return(Option<Expr>),
