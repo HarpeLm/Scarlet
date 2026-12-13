@@ -763,9 +763,9 @@ fn run_html5lib_tree_construction_suite() {
         println!("--- FAIL ---\n{f}");
     }
     if filter.is_none() {
-        assert!(
-            passed >= 1769,
-            "Tree construction regression: {passed}/{total} passed (expected >= 1769)"
+        assert_eq!(
+            passed, total,
+            "Tree construction conformance: {passed}/{total} passed"
         );
     }
 }
