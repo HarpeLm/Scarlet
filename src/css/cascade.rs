@@ -5,11 +5,13 @@ use crate::css::parser::{
     AtRuleBlock, Color, CssRule, CssValue, Declaration, LengthUnit, Stylesheet,
     extract_document_styles, parse_stylesheet, parse_value_tokens,
 };
-use crate::css::selector::{PseudoElement, Specificity};
+use crate::css::selector::{InteractionState, PseudoElement, Specificity};
 use crate::css::style::{
-    AlignItems, BorderSide, BorderStyle, BoxSizing, ComputedStyle, Dimension, Display, EdgeSizes,
-    FlexDirection, FlexWrap, FontStyle, FontWeight, GridTrack, JustifyContent, Overflow, Position,
-    TextAlign, TextDecoration, Visibility,
+    AlignItems, AnimationSpec, BackgroundImage, BorderSide, BorderStyle, BoxShadow, BoxSizing,
+    ComputedStyle, Cursor, Dimension, Display, EdgeSizes, FlexDirection, FlexWrap, FontFaceRule,
+    FontStyle, FontWeight, GridPlacement, GridTrack, JustifyContent, KeyframesRule, Overflow,
+    Position, TextAlign, TextDecoration, TextTransform, TransformOp, TransitionSpec, Visibility,
+    WhiteSpace,
 };
 use crate::css::tokenizer::CssToken;
 use crate::dom::{Document, NodeData, NodeId};
@@ -30,12 +32,22 @@ impl Default for Viewport {
     }
 }
 
-/// Arbre de styles calculés indexé en O(1) par `NodeId` (y compris `::before` et `::after`).
+/// Contexte complet d'évaluation des styles (viewport + interactions + thème).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StyleContext {
+    pub viewport: Viewport,
+    pub interaction: InteractionState,
+    pub dark_mode: bool,
+}
+
+/// Arbre de styles calculés indexé en O(1) par `NodeId` (y compris `::before`, `::after`, `@keyframes`, `@font-face`).
 #[derive(Debug, Clone)]
 pub struct StyledTree {
     styles: Vec<Option<ComputedStyle>>,
     before_styles: Vec<Option<ComputedStyle>>,
     after_styles: Vec<Option<ComputedStyle>>,
+    pub keyframes: HashMap<String, KeyframesRule>,
+    pub font_faces: Vec<FontFaceRule>,
 }
 
 impl StyledTree {
@@ -117,28 +129,57 @@ pub fn compute_styles_with_sheets(
     extra_sheets: &[Stylesheet],
     viewport: Viewport,
 ) -> StyledTree {
+    let ctx = StyleContext {
+        viewport,
+        interaction: InteractionState::default(),
+        dark_mode: false,
+    };
+    compute_styles_with_context(doc, extra_sheets, &ctx)
+}
+
+/// Calcule le `StyledTree` avec contexte d'interaction (`:hover`, `:focus`, `:active`) et thème (`prefers-color-scheme`).
+pub fn compute_styles_with_context(
+    doc: &Document,
+    extra_sheets: &[Stylesheet],
+    ctx: &StyleContext,
+) -> StyledTree {
     let doc_styles = extract_document_styles(doc);
 
     let mut author_rules = Vec::new();
     let mut source_order = 0usize;
+    let mut keyframes = HashMap::new();
+    let mut font_faces = Vec::new();
 
     for sheet in extra_sheets.iter().chain(doc_styles.stylesheets.iter()) {
-        collect_applicable_rules(&sheet.rules, viewport, &mut author_rules, &mut source_order);
+        collect_applicable_rules(
+            &sheet.rules,
+            ctx,
+            &mut author_rules,
+            &mut source_order,
+            &mut keyframes,
+            &mut font_faces,
+        );
     }
 
     let mut ua_rules = Vec::new();
     let mut ua_order = 0usize;
+    let mut ua_kf = HashMap::new();
+    let mut ua_ff = Vec::new();
     collect_applicable_rules(
         &ua_stylesheet().rules,
-        viewport,
+        ctx,
         &mut ua_rules,
         &mut ua_order,
+        &mut ua_kf,
+        &mut ua_ff,
     );
 
     let mut tree = StyledTree {
         styles: Vec::new(),
         before_styles: Vec::new(),
         after_styles: Vec::new(),
+        keyframes,
+        font_faces,
     };
     let root_default = ComputedStyle::initial();
     compute_node_recursive(
@@ -149,7 +190,7 @@ pub fn compute_styles_with_sheets(
         &ua_rules,
         &author_rules,
         &doc_styles.inline_styles,
-        viewport,
+        ctx,
         &mut tree,
     );
     tree
@@ -162,9 +203,11 @@ struct IndexedRule<'a> {
 
 fn collect_applicable_rules<'a>(
     rules: &'a [CssRule],
-    viewport: Viewport,
+    ctx: &StyleContext,
     out: &mut Vec<IndexedRule<'a>>,
     order: &mut usize,
+    keyframes: &mut HashMap<String, KeyframesRule>,
+    font_faces: &mut Vec<FontFaceRule>,
 ) {
     for rule in rules {
         match rule {
@@ -175,44 +218,174 @@ fn collect_applicable_rules<'a>(
                 });
                 *order += 1;
             }
-            CssRule::At(at_rule) => {
-                if at_rule.name == "media"
-                    && media_matches(&at_rule.prelude, viewport)
-                    && let Some(AtRuleBlock::Rules(sub_rules)) = &at_rule.block
-                {
-                    collect_applicable_rules(sub_rules, viewport, out, order);
+            CssRule::At(at_rule) => match at_rule.name.as_str() {
+                "media" => {
+                    if media_matches(&at_rule.prelude, ctx)
+                        && let Some(AtRuleBlock::Rules(sub_rules)) = &at_rule.block
+                    {
+                        collect_applicable_rules(sub_rules, ctx, out, order, keyframes, font_faces);
+                    }
                 }
-            }
+                "keyframes" | "-webkit-keyframes" => {
+                    if let Some(CssToken::Ident(name)) = at_rule.prelude.first()
+                        && let Some(AtRuleBlock::Raw(raw_toks)) = &at_rule.block
+                    {
+                        let kf = parse_keyframes(name, raw_toks);
+                        keyframes.insert(name.clone(), kf);
+                    }
+                }
+                "font-face" => {
+                    if let Some(AtRuleBlock::Declarations(decls)) = &at_rule.block {
+                        font_faces.push(parse_font_face(decls));
+                    }
+                }
+                _ => {}
+            },
         }
     }
 }
 
-fn media_matches(prelude: &[CssToken], viewport: Viewport) -> bool {
+fn parse_keyframes(name: &str, tokens: &[CssToken]) -> KeyframesRule {
+    let mut stops = Vec::new();
     let mut i = 0;
-    while i < prelude.len() {
-        if let CssToken::Ident(feat) = &prelude[i] {
-            let lower = feat.to_ascii_lowercase();
-            if matches!(lower.as_str(), "min-width" | "max-width") {
-                let mut j = i + 1;
-                while j < prelude.len() {
-                    if let CssToken::Dimension { value, unit, .. } = &prelude[j]
-                        && let Some(u) = LengthUnit::parse(unit)
-                    {
-                        let px = unit_to_px(*value, u, 16.0, 16.0, viewport);
-                        if (lower == "min-width" && viewport.width < px)
-                            || (lower == "max-width" && viewport.width > px)
-                        {
-                            return false;
-                        }
-                        break;
+    while i < tokens.len() {
+        let stop_pct = match &tokens[i] {
+            CssToken::Ident(k) if k.eq_ignore_ascii_case("from") => Some(0.0),
+            CssToken::Ident(k) if k.eq_ignore_ascii_case("to") => Some(100.0),
+            CssToken::Percentage(p) => Some(*p),
+            _ => None,
+        };
+        if let Some(pct) = stop_pct {
+            while i < tokens.len() && !matches!(tokens[i], CssToken::LeftBrace) {
+                i += 1;
+            }
+            if i < tokens.len() {
+                i += 1;
+                let mut depth = 1usize;
+                let start = i;
+                while i < tokens.len() && depth > 0 {
+                    match tokens[i] {
+                        CssToken::LeftBrace => depth += 1,
+                        CssToken::RightBrace => depth -= 1,
+                        _ => {}
                     }
-                    j += 1;
+                    if depth > 0 {
+                        i += 1;
+                    }
                 }
+                let mut css_str = String::new();
+                for t in &tokens[start..i] {
+                    css_str.push_str(&t.to_string());
+                }
+                let decls = crate::css::parse_inline_style(&css_str);
+                stops.push((pct, decls));
             }
         }
         i += 1;
     }
-    true
+    KeyframesRule {
+        name: name.to_string(),
+        stops,
+    }
+}
+
+fn parse_font_face(decls: &[Declaration]) -> FontFaceRule {
+    let mut ff = FontFaceRule::default();
+    for d in decls {
+        match d.property.as_str() {
+            "font-family" => {
+                if let CssValue::String(s) | CssValue::Keyword(s) = &d.value {
+                    ff.family = s.clone();
+                }
+            }
+            "src" => match &d.value {
+                CssValue::Url(u) => ff.src = u.clone(),
+                CssValue::List(items) => {
+                    if let Some(CssValue::Url(u)) =
+                        items.iter().find(|v| matches!(v, CssValue::Url(_)))
+                    {
+                        ff.src = u.clone();
+                    }
+                }
+                _ => {}
+            },
+            "font-weight" => match &d.value {
+                CssValue::Keyword(k) if k == "bold" => ff.weight = FontWeight::BOLD,
+                CssValue::Number(n) => ff.weight = FontWeight(*n as u16),
+                _ => {}
+            },
+            "font-style" => {
+                if let CssValue::Keyword(k) = &d.value
+                    && k == "italic"
+                {
+                    ff.style = FontStyle::Italic;
+                }
+            }
+            _ => {}
+        }
+    }
+    ff
+}
+
+fn media_matches(prelude: &[CssToken], ctx: &StyleContext) -> bool {
+    let viewport = ctx.viewport;
+    let mut negated = false;
+    if let Some(CssToken::Ident(first)) = prelude.first()
+        && first.eq_ignore_ascii_case("not")
+    {
+        negated = true;
+    }
+
+    let mut matched = true;
+    let mut i = 0;
+    while i < prelude.len() {
+        if let CssToken::Ident(feat) = &prelude[i] {
+            let lower = feat.to_ascii_lowercase();
+            match lower.as_str() {
+                "print" => {
+                    matched = false;
+                    break;
+                }
+                "min-width" | "max-width" | "min-height" | "max-height" => {
+                    let mut j = i + 1;
+                    while j < prelude.len() {
+                        if let CssToken::Dimension { value, unit, .. } = &prelude[j]
+                            && let Some(u) = LengthUnit::parse(unit)
+                        {
+                            let px = unit_to_px(*value, u, 16.0, 16.0, viewport);
+                            if (lower == "min-width" && viewport.width < px)
+                                || (lower == "max-width" && viewport.width > px)
+                                || (lower == "min-height" && viewport.height < px)
+                                || (lower == "max-height" && viewport.height > px)
+                            {
+                                matched = false;
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                "prefers-color-scheme" => {
+                    let mut j = i + 1;
+                    while j < prelude.len() {
+                        if let CssToken::Ident(scheme) = &prelude[j] {
+                            let is_dark = scheme.eq_ignore_ascii_case("dark");
+                            let is_light = scheme.eq_ignore_ascii_case("light");
+                            if (is_dark && !ctx.dark_mode) || (is_light && ctx.dark_mode) {
+                                matched = false;
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    if negated { !matched } else { matched }
 }
 
 #[derive(Clone, Copy)]
@@ -232,16 +405,22 @@ fn compute_node_recursive(
     ua_rules: &[IndexedRule<'_>],
     author_rules: &[IndexedRule<'_>],
     inline_styles: &[(NodeId, Vec<Declaration>)],
-    viewport: Viewport,
+    ctx: &StyleContext,
     tree: &mut StyledTree,
 ) {
+    let viewport = ctx.viewport;
     let node = doc.get(node_id);
     let (computed, next_root_font_size) = match &node.data {
         NodeData::Element { .. } => {
             let mut entries: Vec<CascadeEntry<'_>> = Vec::new();
 
             for r in ua_rules {
-                if let Some(spec) = r.rule.selectors.max_matching_specificity(doc, node_id) {
+                if let Some(spec) = r.rule.selectors.max_matching_specificity_with_state(
+                    doc,
+                    node_id,
+                    None,
+                    &ctx.interaction,
+                ) {
                     for decl in &r.rule.declarations {
                         entries.push(CascadeEntry {
                             decl,
@@ -254,7 +433,12 @@ fn compute_node_recursive(
             }
 
             for r in author_rules {
-                if let Some(spec) = r.rule.selectors.max_matching_specificity(doc, node_id) {
+                if let Some(spec) = r.rule.selectors.max_matching_specificity_with_state(
+                    doc,
+                    node_id,
+                    None,
+                    &ctx.interaction,
+                ) {
                     for decl in &r.rule.declarations {
                         entries.push(CascadeEntry {
                             decl,
@@ -340,7 +524,7 @@ fn compute_node_recursive(
                     &style,
                     effective_root_fs,
                     author_rules,
-                    viewport,
+                    ctx,
                 ) {
                     tree.set_pseudo_style(node_id, pseudo, p_style);
                 }
@@ -360,7 +544,7 @@ fn compute_node_recursive(
             ua_rules,
             author_rules,
             inline_styles,
-            viewport,
+            ctx,
             tree,
         );
     }
@@ -477,15 +661,17 @@ fn compute_pseudo_style(
     element_style: &ComputedStyle,
     root_fs: f64,
     author_rules: &[IndexedRule<'_>],
-    viewport: Viewport,
+    ctx: &StyleContext,
 ) -> Option<ComputedStyle> {
+    let viewport = ctx.viewport;
     let mut entries: Vec<CascadeEntry<'_>> = Vec::new();
     for r in author_rules {
-        if let Some(spec) =
-            r.rule
-                .selectors
-                .max_matching_specificity_for_pseudo(doc, node_id, Some(pseudo))
-        {
+        if let Some(spec) = r.rule.selectors.max_matching_specificity_with_state(
+            doc,
+            node_id,
+            Some(pseudo),
+            &ctx.interaction,
+        ) {
             for decl in &r.rule.declarations {
                 entries.push(CascadeEntry {
                     decl,
@@ -979,6 +1165,75 @@ fn apply_declaration_with_value(
         "grid-template-rows" => {
             style.grid_template_rows = parse_grid_tracks(raw_tokens, em, root_fs, viewport);
         }
+        "grid-column" => {
+            style.grid_column = parse_grid_placement(raw_tokens);
+        }
+        "grid-row" => {
+            style.grid_row = parse_grid_placement(raw_tokens);
+        }
+        "background-image" => {
+            if let Some(bg) = parse_background_image(val, raw_tokens) {
+                style.background_image = bg;
+            }
+        }
+        "box-shadow" => {
+            style.box_shadow = parse_box_shadows(raw_tokens, em, root_fs, viewport, style.color);
+        }
+        "transform" => {
+            style.transform = parse_transforms(raw_tokens, em, root_fs, viewport);
+        }
+        "transition" => {
+            style.transition = parse_transitions(raw_tokens);
+        }
+        "animation" => {
+            style.animation = parse_animations(raw_tokens);
+        }
+        "white-space" => {
+            if let CssValue::Keyword(k) = val {
+                style.white_space = match k.as_str() {
+                    "normal" => WhiteSpace::Normal,
+                    "nowrap" => WhiteSpace::Nowrap,
+                    "pre" => WhiteSpace::Pre,
+                    "pre-wrap" => WhiteSpace::PreWrap,
+                    "pre-line" => WhiteSpace::PreLine,
+                    _ => style.white_space,
+                };
+            }
+        }
+        "text-transform" => {
+            if let CssValue::Keyword(k) = val {
+                style.text_transform = match k.as_str() {
+                    "none" => TextTransform::None,
+                    "uppercase" => TextTransform::Uppercase,
+                    "lowercase" => TextTransform::Lowercase,
+                    "capitalize" => TextTransform::Capitalize,
+                    _ => style.text_transform,
+                };
+            }
+        }
+        "letter-spacing" => {
+            if let Some(px) = parse_px(val, em, root_fs, viewport) {
+                style.letter_spacing = px;
+            }
+        }
+        "cursor" => {
+            if let CssValue::Keyword(k) = val {
+                style.cursor = match k.as_str() {
+                    "auto" => Cursor::Auto,
+                    "default" => Cursor::Default,
+                    "pointer" => Cursor::Pointer,
+                    "text" => Cursor::Text,
+                    "move" => Cursor::Move,
+                    "not-allowed" => Cursor::NotAllowed,
+                    _ => style.cursor,
+                };
+            }
+        }
+        "pointer-events" => {
+            if let CssValue::Keyword(k) = val {
+                style.pointer_events = k != "none";
+            }
+        }
         _ => {}
     }
 }
@@ -1271,11 +1526,334 @@ fn parse_grid_tracks(
                 }
                 i = end;
             }
+            CssToken::Function(name) if name.eq_ignore_ascii_case("minmax") => {
+                let mut depth = 1usize;
+                let start = i + 1;
+                let mut end = start;
+                while end < tokens.len() {
+                    match &tokens[end] {
+                        CssToken::Function(_) | CssToken::LeftParen => depth += 1,
+                        CssToken::RightParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let inner = &tokens[start..end];
+                if let Some(comma) = inner.iter().position(|t| matches!(t, CssToken::Comma)) {
+                    let lo = parse_grid_tracks(&inner[..comma], em, root_fs, viewport)
+                        .into_iter()
+                        .next()
+                        .and_then(|t| match t {
+                            GridTrack::Px(p) => Some(p),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    let hi = parse_grid_tracks(&inner[comma + 1..], em, root_fs, viewport)
+                        .into_iter()
+                        .next()
+                        .and_then(|t| match t {
+                            GridTrack::Px(p) => Some(p),
+                            _ => None,
+                        })
+                        .unwrap_or(f64::INFINITY);
+                    tracks.push(GridTrack::MinMax(lo, hi));
+                }
+                i = end;
+            }
             _ => {}
         }
         i += 1;
     }
     tracks
+}
+
+fn parse_grid_placement(tokens: &[CssToken]) -> GridPlacement {
+    let nums: Vec<i32> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            CssToken::Number { value, .. } => Some(*value as i32),
+            _ => None,
+        })
+        .collect();
+    match nums.as_slice() {
+        [s] => GridPlacement {
+            start: Some(*s),
+            end: None,
+        },
+        [s, e, ..] => GridPlacement {
+            start: Some(*s),
+            end: Some(*e),
+        },
+        [] => GridPlacement::default(),
+    }
+}
+
+fn parse_background_image(val: &CssValue, raw_tokens: &[CssToken]) -> Option<BackgroundImage> {
+    if let CssValue::Url(u) = val {
+        return Some(BackgroundImage::Url(u.clone()));
+    }
+    if let CssValue::Function { name, args } = val
+        && name == "linear-gradient"
+    {
+        let mut angle_deg = 180.0;
+        let mut stops = Vec::new();
+        for arg in args {
+            match arg {
+                CssValue::Color(c) => stops.push((*c, None)),
+                CssValue::Percentage(p) => {
+                    if let Some(last) = stops.last_mut() {
+                        last.1 = Some(*p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for tok in raw_tokens {
+            if let CssToken::Dimension { value, unit, .. } = tok
+                && unit.eq_ignore_ascii_case("deg")
+            {
+                angle_deg = *value;
+                break;
+            }
+        }
+        if !stops.is_empty() {
+            return Some(BackgroundImage::LinearGradient { angle_deg, stops });
+        }
+    }
+    None
+}
+
+fn parse_box_shadows(
+    tokens: &[CssToken],
+    em: f64,
+    root_fs: f64,
+    viewport: Viewport,
+    current_color: Color,
+) -> Vec<BoxShadow> {
+    let mut shadows = Vec::new();
+    for group in tokens.split(|t| matches!(t, CssToken::Comma)) {
+        let val = parse_value_tokens(group);
+        let items: &[CssValue] = match &val {
+            CssValue::List(l) => l.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut lengths = Vec::new();
+        let mut color = current_color;
+        let mut inset = false;
+        for item in items {
+            if let Some(px) = parse_px(item, em, root_fs, viewport) {
+                lengths.push(px);
+            } else if let CssValue::Color(c) = item {
+                color = *c;
+            } else if let CssValue::Keyword(k) = item
+                && k == "inset"
+            {
+                inset = true;
+            }
+        }
+        if lengths.len() >= 2 {
+            shadows.push(BoxShadow {
+                offset_x: lengths[0],
+                offset_y: lengths[1],
+                blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
+                spread: lengths.get(3).copied().unwrap_or(0.0),
+                color,
+                inset,
+            });
+        }
+    }
+    shadows
+}
+
+fn parse_transforms(
+    tokens: &[CssToken],
+    em: f64,
+    root_fs: f64,
+    viewport: Viewport,
+) -> Vec<TransformOp> {
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i] {
+            let start = i + 1;
+            let mut end = start;
+            let mut depth = 1usize;
+            while end < tokens.len() {
+                match tokens[end] {
+                    CssToken::Function(_) | CssToken::LeftParen => depth += 1,
+                    CssToken::RightParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                end += 1;
+            }
+            let inner = &tokens[start..end];
+            let val = parse_value_tokens(inner);
+            let args: &[CssValue] = match &val {
+                CssValue::List(l) => l.as_slice(),
+                single => std::slice::from_ref(single),
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "translatex" => {
+                    if let Some(d) = args
+                        .first()
+                        .and_then(|a| parse_dimension(a, em, root_fs, viewport))
+                    {
+                        ops.push(TransformOp::TranslateX(d));
+                    }
+                }
+                "translatey" => {
+                    if let Some(d) = args
+                        .first()
+                        .and_then(|a| parse_dimension(a, em, root_fs, viewport))
+                    {
+                        ops.push(TransformOp::TranslateY(d));
+                    }
+                }
+                "translate" => {
+                    let dx = args
+                        .first()
+                        .and_then(|a| parse_dimension(a, em, root_fs, viewport))
+                        .unwrap_or(Dimension::Px(0.0));
+                    let dy = args
+                        .get(1)
+                        .and_then(|a| parse_dimension(a, em, root_fs, viewport))
+                        .unwrap_or(Dimension::Px(0.0));
+                    ops.push(TransformOp::Translate(dx, dy));
+                }
+                "scale" => {
+                    let sx = match args.first() {
+                        Some(CssValue::Number(n)) => *n,
+                        _ => 1.0,
+                    };
+                    let sy = match args.get(1) {
+                        Some(CssValue::Number(n)) => *n,
+                        _ => sx,
+                    };
+                    ops.push(TransformOp::Scale(sx, sy));
+                }
+                "rotate" => {
+                    for tok in inner {
+                        if let CssToken::Dimension { value, unit, .. } = tok {
+                            let deg = match unit.to_ascii_lowercase().as_str() {
+                                "deg" => *value,
+                                "rad" => value.to_degrees(),
+                                "turn" => *value * 360.0,
+                                _ => 0.0,
+                            };
+                            ops.push(TransformOp::Rotate(deg));
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    ops
+}
+
+fn parse_time_ms(tok: &CssToken) -> Option<f64> {
+    if let CssToken::Dimension { value, unit, .. } = tok {
+        match unit.to_ascii_lowercase().as_str() {
+            "ms" => Some(*value),
+            "s" => Some(*value * 1000.0),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_transitions(tokens: &[CssToken]) -> Vec<TransitionSpec> {
+    let mut specs = Vec::new();
+    for group in tokens.split(|t| matches!(t, CssToken::Comma)) {
+        let mut property = "all".to_string();
+        let mut timing = "ease".to_string();
+        let mut times = Vec::new();
+        for tok in group {
+            match tok {
+                CssToken::Ident(s) => {
+                    let l = s.to_ascii_lowercase();
+                    if matches!(
+                        l.as_str(),
+                        "ease" | "linear" | "ease-in" | "ease-out" | "ease-in-out"
+                    ) {
+                        timing = l;
+                    } else {
+                        property = l;
+                    }
+                }
+                _ => {
+                    if let Some(ms) = parse_time_ms(tok) {
+                        times.push(ms);
+                    }
+                }
+            }
+        }
+        if !times.is_empty() {
+            specs.push(TransitionSpec {
+                property,
+                duration_ms: times[0],
+                timing,
+                delay_ms: times.get(1).copied().unwrap_or(0.0),
+            });
+        }
+    }
+    specs
+}
+
+fn parse_animations(tokens: &[CssToken]) -> Vec<AnimationSpec> {
+    let mut specs = Vec::new();
+    for group in tokens.split(|t| matches!(t, CssToken::Comma)) {
+        let mut name = String::new();
+        let mut timing = "ease".to_string();
+        let mut duration_ms = 0.0;
+        let mut iteration_count = 1.0;
+        for tok in group {
+            match tok {
+                CssToken::Ident(s) => {
+                    let l = s.to_ascii_lowercase();
+                    if matches!(
+                        l.as_str(),
+                        "ease" | "linear" | "ease-in" | "ease-out" | "ease-in-out"
+                    ) {
+                        timing = l;
+                    } else if l == "infinite" {
+                        iteration_count = f64::INFINITY;
+                    } else if name.is_empty() {
+                        name = s.clone();
+                    }
+                }
+                CssToken::Number { value, .. } => iteration_count = *value,
+                _ => {
+                    if let Some(ms) = parse_time_ms(tok) {
+                        duration_ms = ms;
+                    }
+                }
+            }
+        }
+        if !name.is_empty() {
+            specs.push(AnimationSpec {
+                name,
+                duration_ms,
+                iteration_count,
+                timing,
+            });
+        }
+    }
+    specs
 }
 
 fn apply_edges_shorthand(
@@ -1574,5 +2152,83 @@ mod tests {
         let before = tree.before_style(div_id).unwrap();
         assert_eq!(before.content.as_deref(), Some(">> "));
         assert_eq!(before.color, Color::rgb(255, 215, 0));
+    }
+
+    #[test]
+    fn css3_animations_transforms_shadows_gradients_and_interactive_states() {
+        let (doc, _) = parse_html(
+            r#"<!DOCTYPE html>
+            <html>
+              <head>
+                <style>
+                  @font-face {
+                    font-family: "ScarletSans";
+                    src: url(/fonts/scarlet.woff2);
+                    font-weight: bold;
+                  }
+                  @keyframes fadeIn {
+                    from { opacity: 0; }
+                    to { opacity: 1; }
+                  }
+                  button {
+                    background-image: linear-gradient(90deg, red, blue);
+                    box-shadow: 0px 4px 10px rgba(0, 0, 0, 0.5);
+                    transform: translateX(10px) scale(1.2);
+                    transition: opacity 250ms ease-in-out;
+                    animation: fadeIn 1s linear infinite;
+                    cursor: pointer;
+                  }
+                  button:hover {
+                    opacity: 0.9;
+                  }
+                  p:nth-of-type(2) {
+                    text-transform: uppercase;
+                  }
+                  @media (prefers-color-scheme: dark) {
+                    body { background-color: black; }
+                  }
+                </style>
+              </head>
+              <body>
+                <button>Go</button>
+                <p>One</p>
+                <p>Two</p>
+              </body>
+            </html>"#,
+        );
+
+        let btn_id = find_tag(&doc, "button");
+        let ctx = StyleContext {
+            viewport: Viewport::default(),
+            interaction: InteractionState {
+                hovered: Some(btn_id),
+                focused: None,
+                active: None,
+            },
+            dark_mode: true,
+        };
+        let tree = compute_styles_with_context(&doc, &[], &ctx);
+
+        assert_eq!(tree.font_faces.len(), 1);
+        assert_eq!(tree.font_faces[0].family, "ScarletSans");
+        assert!(tree.keyframes.contains_key("fadeIn"));
+        assert_eq!(
+            tree.style(find_tag(&doc, "body")).unwrap().background_color,
+            Color::rgb(0, 0, 0)
+        );
+
+        let btn = tree.style(btn_id).unwrap();
+        assert_eq!(btn.opacity, 0.9); // :hover actif
+        assert_eq!(btn.cursor, Cursor::Pointer);
+        assert_eq!(btn.box_shadow.len(), 1);
+        assert_eq!(btn.transform.len(), 2);
+        assert_eq!(btn.transition.len(), 1);
+        assert_eq!(btn.transition[0].duration_ms, 250.0);
+        assert_eq!(btn.animation.len(), 1);
+        assert_eq!(btn.animation[0].iteration_count, f64::INFINITY);
+        assert!(matches!(
+            btn.background_image,
+            BackgroundImage::LinearGradient { .. }
+        ));
     }
 }
