@@ -33,6 +33,7 @@ pub enum Token {
     },
     Comment(String),
     Character(char),
+    Characters(String),
     EndOfFile,
 }
 
@@ -359,6 +360,14 @@ impl Tokenizer {
         }
     }
 
+    fn append_str_to_tag_name(&mut self, s: &str) {
+        if let Some(tag) = &mut self.current_tag {
+            match tag {
+                CurrentTag::Start { name, .. } | CurrentTag::End { name, .. } => name.push_str(s),
+            }
+        }
+    }
+
     fn append_to_tag_name(&mut self, c: char) {
         if let Some(tag) = &mut self.current_tag {
             match tag {
@@ -406,53 +415,81 @@ impl Tokenizer {
 
     fn step(&mut self) {
         match self.state {
-            State::Data => match self.stream.consume() {
-                Some('&') => {
-                    self.return_state = State::Data;
-                    self.state = State::CharacterReference;
+            State::Data => {
+                if let Some(run) = self.stream.consume_plain_ascii_run() {
+                    let s = run.to_string();
+                    self.emit(Token::Characters(s));
+                    return;
                 }
-                Some('<') => self.state = State::TagOpen,
-                Some('\0') => {
-                    self.error("unexpected-null-character");
-                    self.emit_char('\0');
+                match self.stream.consume() {
+                    Some('&') => {
+                        self.return_state = State::Data;
+                        self.state = State::CharacterReference;
+                    }
+                    Some('<') => self.state = State::TagOpen,
+                    Some('\0') => {
+                        self.error("unexpected-null-character");
+                        self.emit_char('\0');
+                    }
+                    Some(c) => self.emit_char(c),
+                    None => self.emit(Token::EndOfFile),
                 }
-                Some(c) => self.emit_char(c),
-                None => self.emit(Token::EndOfFile),
-            },
+            }
 
-            State::Rcdata => match self.stream.consume() {
-                Some('&') => {
-                    self.return_state = State::Rcdata;
-                    self.state = State::CharacterReference;
+            State::Rcdata => {
+                if let Some(run) = self.stream.consume_plain_ascii_run() {
+                    let s = run.to_string();
+                    self.emit(Token::Characters(s));
+                    return;
                 }
-                Some('<') => self.state = State::RcdataLessThanSign,
-                Some('\0') => {
-                    self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                match self.stream.consume() {
+                    Some('&') => {
+                        self.return_state = State::Rcdata;
+                        self.state = State::CharacterReference;
+                    }
+                    Some('<') => self.state = State::RcdataLessThanSign,
+                    Some('\0') => {
+                        self.error("unexpected-null-character");
+                        self.emit_char('\u{FFFD}');
+                    }
+                    Some(c) => self.emit_char(c),
+                    None => self.emit(Token::EndOfFile),
                 }
-                Some(c) => self.emit_char(c),
-                None => self.emit(Token::EndOfFile),
-            },
+            }
 
-            State::Rawtext => match self.stream.consume() {
-                Some('<') => self.state = State::RawtextLessThanSign,
-                Some('\0') => {
-                    self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+            State::Rawtext => {
+                if let Some(run) = self.stream.consume_plain_ascii_run() {
+                    let s = run.to_string();
+                    self.emit(Token::Characters(s));
+                    return;
                 }
-                Some(c) => self.emit_char(c),
-                None => self.emit(Token::EndOfFile),
-            },
+                match self.stream.consume() {
+                    Some('<') => self.state = State::RawtextLessThanSign,
+                    Some('\0') => {
+                        self.error("unexpected-null-character");
+                        self.emit_char('\u{FFFD}');
+                    }
+                    Some(c) => self.emit_char(c),
+                    None => self.emit(Token::EndOfFile),
+                }
+            }
 
-            State::ScriptData => match self.stream.consume() {
-                Some('<') => self.state = State::ScriptDataLessThanSign,
-                Some('\0') => {
-                    self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+            State::ScriptData => {
+                if let Some(run) = self.stream.consume_plain_ascii_run() {
+                    let s = run.to_string();
+                    self.emit(Token::Characters(s));
+                    return;
                 }
-                Some(c) => self.emit_char(c),
-                None => self.emit(Token::EndOfFile),
-            },
+                match self.stream.consume() {
+                    Some('<') => self.state = State::ScriptDataLessThanSign,
+                    Some('\0') => {
+                        self.error("unexpected-null-character");
+                        self.emit_char('\u{FFFD}');
+                    }
+                    Some(c) => self.emit_char(c),
+                    None => self.emit(Token::EndOfFile),
+                }
+            }
 
             State::Plaintext => match self.stream.consume() {
                 Some('\0') => {
@@ -522,26 +559,33 @@ impl Tokenizer {
                 }
             },
 
-            State::TagName => match self.stream.consume() {
-                Some(c) if is_whitespace(c) => self.state = State::BeforeAttributeName,
-                Some('/') => self.state = State::SelfClosingStartTag,
-                Some('>') => {
-                    self.state = State::Data;
-                    self.emit_current_tag();
+            State::TagName => {
+                if let Some(run) = self.stream.consume_lowercase_tag_run() {
+                    let s = run.to_string();
+                    self.append_str_to_tag_name(&s);
+                    return;
                 }
-                Some(c) if c.is_ascii_uppercase() => {
-                    self.append_to_tag_name(c.to_ascii_lowercase());
+                match self.stream.consume() {
+                    Some(c) if is_whitespace(c) => self.state = State::BeforeAttributeName,
+                    Some('/') => self.state = State::SelfClosingStartTag,
+                    Some('>') => {
+                        self.state = State::Data;
+                        self.emit_current_tag();
+                    }
+                    Some(c) if c.is_ascii_uppercase() => {
+                        self.append_to_tag_name(c.to_ascii_lowercase());
+                    }
+                    Some('\0') => {
+                        self.error("unexpected-null-character");
+                        self.append_to_tag_name('\u{FFFD}');
+                    }
+                    Some(c) => self.append_to_tag_name(c),
+                    None => {
+                        self.error("eof-in-tag");
+                        self.emit(Token::EndOfFile);
+                    }
                 }
-                Some('\0') => {
-                    self.error("unexpected-null-character");
-                    self.append_to_tag_name('\u{FFFD}');
-                }
-                Some(c) => self.append_to_tag_name(c),
-                None => {
-                    self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
-                }
-            },
+            }
 
             // --- RCDATA / RAWTEXT / SCRIPT end tag handling ---
             State::RcdataLessThanSign => match self.stream.consume() {
@@ -971,22 +1015,28 @@ impl Tokenizer {
                 }
             },
 
-            State::AttributeValueDoubleQuoted => match self.stream.consume() {
-                Some('"') => self.state = State::AfterAttributeValueQuoted,
-                Some('&') => {
-                    self.return_state = State::AttributeValueDoubleQuoted;
-                    self.state = State::CharacterReference;
+            State::AttributeValueDoubleQuoted => {
+                if let Some(run) = self.stream.consume_attr_dq_run() {
+                    self.current_attr_value.push_str(run);
+                    return;
                 }
-                Some('\0') => {
-                    self.error("unexpected-null-character");
-                    self.current_attr_value.push('\u{FFFD}');
+                match self.stream.consume() {
+                    Some('"') => self.state = State::AfterAttributeValueQuoted,
+                    Some('&') => {
+                        self.return_state = State::AttributeValueDoubleQuoted;
+                        self.state = State::CharacterReference;
+                    }
+                    Some('\0') => {
+                        self.error("unexpected-null-character");
+                        self.current_attr_value.push('\u{FFFD}');
+                    }
+                    Some(c) => self.current_attr_value.push(c),
+                    None => {
+                        self.error("eof-in-tag");
+                        self.emit(Token::EndOfFile);
+                    }
                 }
-                Some(c) => self.current_attr_value.push(c),
-                None => {
-                    self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
-                }
-            },
+            }
 
             State::AttributeValueSingleQuoted => match self.stream.consume() {
                 Some('\'') => self.state = State::AfterAttributeValueQuoted,
@@ -1984,16 +2034,16 @@ mod tests {
                 self_closing: false,
             }
         );
-        assert_eq!(tokens[1], Token::Character('S'));
+        assert_eq!(tokens[1], Token::Characters("Salut".into()));
         assert_eq!(
-            tokens[6],
+            tokens[2],
             Token::EndTag {
                 name: "div".into(),
                 attributes: vec![],
                 self_closing: false,
             }
         );
-        assert_eq!(tokens[7], Token::EndOfFile);
+        assert_eq!(tokens[3], Token::EndOfFile);
     }
 
     #[test]
@@ -2001,13 +2051,14 @@ mod tests {
         let mut tok = Tokenizer::new("<!-- note -->5 &lt; 6 &amp; &#x2764;");
         let tokens = tok.tokenize_all();
         assert_eq!(tokens[0], Token::Comment(" note ".into()));
-        let text: String = tokens
-            .iter()
-            .filter_map(|t| match t {
-                Token::Character(c) => Some(*c),
-                _ => None,
-            })
-            .collect();
+        let mut text = String::new();
+        for t in &tokens {
+            match t {
+                Token::Character(c) => text.push(*c),
+                Token::Characters(s) => text.push_str(s),
+                _ => {}
+            }
+        }
         assert_eq!(text, "5 < 6 & ❤");
     }
 
