@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::dom::Attribute;
+use crate::dom::{Attribute, intern_attr_name};
 use crate::entities::{MAX_ENTITY_NAME_LEN, lookup_entity};
 use crate::input::InputStream;
 
@@ -33,7 +33,7 @@ pub enum Token {
     },
     Comment(String),
     Character(char),
-    Characters(String),
+    CharactersRange(usize, usize),
     EndOfFile,
 }
 
@@ -203,6 +203,12 @@ impl Tokenizer {
         self.stream.finish();
     }
 
+    /// Retourne la tranche texte correspondant à un `Token::CharactersRange(start, end)`.
+    #[inline]
+    pub fn slice(&self, start: usize, end: usize) -> &str {
+        self.stream.slice(start, end)
+    }
+
     /// Permet au Tree Builder de basculer l'état du Tokenizer (ex. `Rcdata` pour `<title>`).
     pub fn set_state(&mut self, state: State) {
         self.state = state;
@@ -344,7 +350,8 @@ impl Tokenizer {
         if self.current_attr_name.is_empty() {
             return;
         }
-        let name = std::mem::take(&mut self.current_attr_name);
+        let name = intern_attr_name(&self.current_attr_name);
+        self.current_attr_name.clear();
         let value = std::mem::take(&mut self.current_attr_value);
         if let Some(tag) = &mut self.current_tag {
             let attrs = match tag {
@@ -416,9 +423,8 @@ impl Tokenizer {
     fn step(&mut self) {
         match self.state {
             State::Data => {
-                if let Some(run) = self.stream.consume_plain_ascii_run() {
-                    let s = run.to_string();
-                    self.emit(Token::Characters(s));
+                if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
+                    self.emit(Token::CharactersRange(start, end));
                     return;
                 }
                 match self.stream.consume() {
@@ -437,9 +443,8 @@ impl Tokenizer {
             }
 
             State::Rcdata => {
-                if let Some(run) = self.stream.consume_plain_ascii_run() {
-                    let s = run.to_string();
-                    self.emit(Token::Characters(s));
+                if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
+                    self.emit(Token::CharactersRange(start, end));
                     return;
                 }
                 match self.stream.consume() {
@@ -458,9 +463,8 @@ impl Tokenizer {
             }
 
             State::Rawtext => {
-                if let Some(run) = self.stream.consume_plain_ascii_run() {
-                    let s = run.to_string();
-                    self.emit(Token::Characters(s));
+                if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
+                    self.emit(Token::CharactersRange(start, end));
                     return;
                 }
                 match self.stream.consume() {
@@ -475,9 +479,8 @@ impl Tokenizer {
             }
 
             State::ScriptData => {
-                if let Some(run) = self.stream.consume_plain_ascii_run() {
-                    let s = run.to_string();
-                    self.emit(Token::Characters(s));
+                if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
+                    self.emit(Token::CharactersRange(start, end));
                     return;
                 }
                 match self.stream.consume() {
@@ -2019,22 +2022,23 @@ mod tests {
                 name: "div".into(),
                 attributes: vec![
                     Attribute {
-                        name: "id".into(),
+                        name: intern_attr_name("id"),
                         value: "main".into()
                     },
                     Attribute {
-                        name: "class".into(),
+                        name: intern_attr_name("class"),
                         value: "box".into()
                     },
                     Attribute {
-                        name: "data-x".into(),
+                        name: intern_attr_name("data-x"),
                         value: "42".into()
                     },
                 ],
                 self_closing: false,
             }
         );
-        assert_eq!(tokens[1], Token::Characters("Salut".into()));
+        assert_eq!(tokens[1], Token::CharactersRange(37, 42));
+        assert_eq!(tok.slice(37, 42), "Salut");
         assert_eq!(
             tokens[2],
             Token::EndTag {
@@ -2055,7 +2059,7 @@ mod tests {
         for t in &tokens {
             match t {
                 Token::Character(c) => text.push(*c),
-                Token::Characters(s) => text.push_str(s),
+                Token::CharactersRange(start, end) => text.push_str(tok.slice(*start, *end)),
                 _ => {}
             }
         }
