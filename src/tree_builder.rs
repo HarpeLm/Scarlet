@@ -510,12 +510,7 @@ impl TreeBuilder {
 
             let furthest_idx = self.open_elements[stack_idx + 1..]
                 .iter()
-                .position(|&id| {
-                    self.document
-                        .get(id)
-                        .tag_name()
-                        .is_some_and(is_special_element)
-                })
+                .position(|&id| is_special_node(&self.document, id))
                 .map(|rel| stack_idx + 1 + rel);
 
             let Some(furthest_block_idx) = furthest_idx else {
@@ -649,7 +644,7 @@ impl TreeBuilder {
                 self.open_elements.truncate(idx);
                 break;
             }
-            if is_special_element(tag) {
+            if is_special_node(&self.document, node_id) {
                 break;
             }
         }
@@ -2124,7 +2119,18 @@ impl TreeBuilder {
                         | "thead"
                         | "tr"
                 ) => {}
-            Token::EndOfFile => self.handle_in_body(token, tokenizer),
+            Token::EndOfFile => {
+                let open_opt = self
+                    .open_elements
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| self.document.get(id).tag_name() == Some("option"));
+                if let Some(opt_id) = open_opt {
+                    self.sync_selectedcontent(opt_id);
+                }
+                self.handle_in_body(token, tokenizer);
+            }
             other => {
                 self.foster_parenting = true;
                 self.handle_in_body(other, tokenizer);
@@ -2237,7 +2243,18 @@ impl TreeBuilder {
                 }
             }
             Token::EndTag { ref name, .. } if name == "col" => {}
-            Token::EndOfFile => self.handle_in_body(token, tokenizer),
+            Token::EndOfFile => {
+                let open_opt = self
+                    .open_elements
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| self.document.get(id).tag_name() == Some("option"));
+                if let Some(opt_id) = open_opt {
+                    self.sync_selectedcontent(opt_id);
+                }
+                self.handle_in_body(token, tokenizer);
+            }
             other => {
                 if self.current_tag_name() == Some("colgroup") {
                     self.open_elements.pop();
@@ -2420,11 +2437,62 @@ impl TreeBuilder {
         }
     }
 
+    fn find_descendant_tag(&self, root: NodeId, target: &str) -> Option<NodeId> {
+        for &child in &self.document.get(root).children {
+            if self.document.get(child).tag_name() == Some(target) {
+                return Some(child);
+            }
+            if let Some(found) = self.find_descendant_tag(child, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn sync_selectedcontent(&mut self, option_id: NodeId) {
+        let Some(select_id) = self
+            .open_elements
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| self.document.get(id).tag_name() == Some("select"))
+        else {
+            return;
+        };
+        let Some(sc_id) = self.find_descendant_tag(select_id, "selectedcontent") else {
+            return;
+        };
+        let is_selected = self
+            .document
+            .get(option_id)
+            .get_attribute("selected")
+            .is_some();
+        let sc_empty = self.document.get(sc_id).children.is_empty();
+        if sc_empty || is_selected {
+            self.document.clear_children(sc_id);
+            self.document.clone_children_into(option_id, sc_id);
+        }
+    }
+
+    fn pop_option_if_current(&mut self) {
+        if self.current_tag_name() == Some("option")
+            && let Some(opt_id) = self.open_elements.pop()
+        {
+            self.sync_selectedcontent(opt_id);
+        }
+    }
+
     fn handle_in_select(&mut self, token: Token, tokenizer: &mut Tokenizer) {
         match token {
             Token::Character('\0') => {}
-            Token::Character(c) => self.insert_text(c),
-            Token::Characters(s) => self.insert_text_str(&s),
+            Token::Character(c) => {
+                self.reconstruct_active_formatting();
+                self.insert_text(c);
+            }
+            Token::Characters(s) => {
+                self.reconstruct_active_formatting();
+                self.insert_text_str(&s);
+            }
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
             Token::StartTag {
@@ -2432,9 +2500,7 @@ impl TreeBuilder {
                 ref attributes,
                 ..
             } if name == "option" => {
-                if self.current_tag_name() == Some("option") {
-                    self.open_elements.pop();
-                }
+                self.pop_option_if_current();
                 self.reconstruct_active_formatting();
                 self.insert_element("option", attributes.clone());
             }
@@ -2443,9 +2509,7 @@ impl TreeBuilder {
                 ref attributes,
                 ..
             } if name == "optgroup" => {
-                if self.current_tag_name() == Some("option") {
-                    self.open_elements.pop();
-                }
+                self.pop_option_if_current();
                 if self.current_tag_name() == Some("optgroup") {
                     self.open_elements.pop();
                 }
@@ -2461,25 +2525,32 @@ impl TreeBuilder {
                         .tag_name()
                         == Some("optgroup")
                 {
-                    self.open_elements.pop();
+                    self.pop_option_if_current();
                 }
                 if self.current_tag_name() == Some("optgroup") {
                     self.open_elements.pop();
                 }
             }
             Token::EndTag { ref name, .. } if name == "option" => {
-                if self.current_tag_name() == Some("option") {
-                    self.open_elements.pop();
-                }
+                self.pop_option_if_current();
             }
             Token::EndTag { ref name, .. } if name == "select" => {
                 if self.has_in_select_scope("select") {
+                    let open_opt = self
+                        .open_elements
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&id| self.document.get(id).tag_name() == Some("option"));
+                    if let Some(opt_id) = open_opt {
+                        self.sync_selectedcontent(opt_id);
+                    }
                     self.pop_until("select");
                     self.reset_insertion_mode();
                 }
             }
             Token::StartTag { ref name, .. } if name == "select" => {
-                if self.has_in_select_scope("select") {
+                if self.has_in_default_scope("select") {
                     self.pop_until("select");
                     self.reset_insertion_mode();
                 }
@@ -2489,6 +2560,8 @@ impl TreeBuilder {
                     self.pop_until("select");
                     self.reset_insertion_mode();
                     self.process_token(token, tokenizer);
+                } else if self.is_fragment && name == "textarea" {
+                    self.handle_in_body(token, tokenizer);
                 }
             }
             Token::StartTag {
@@ -2500,9 +2573,7 @@ impl TreeBuilder {
                 self.open_elements.pop();
             }
             Token::StartTag { ref name, .. } if name == "hr" => {
-                if self.current_tag_name() == Some("option") {
-                    self.open_elements.pop();
-                }
+                self.pop_option_if_current();
                 if self.current_tag_name() == Some("optgroup") {
                     self.open_elements.pop();
                 }
@@ -2516,7 +2587,18 @@ impl TreeBuilder {
             Token::EndTag { ref name, .. } if name == "template" => {
                 self.handle_in_head(token, tokenizer);
             }
-            Token::EndOfFile => self.handle_in_body(token, tokenizer),
+            Token::EndOfFile => {
+                let open_opt = self
+                    .open_elements
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| self.document.get(id).tag_name() == Some("option"));
+                if let Some(opt_id) = open_opt {
+                    self.sync_selectedcontent(opt_id);
+                }
+                self.handle_in_body(token, tokenizer);
+            }
             Token::StartTag { ref name, .. }
                 if !matches!(
                     name.as_str(),
@@ -2524,6 +2606,11 @@ impl TreeBuilder {
                 ) =>
             {
                 self.handle_in_body(token, tokenizer);
+            }
+            Token::EndTag { ref name, .. } if is_formatting_tag(name) => {
+                if self.has_in_scope(name, &["select", "html", "template"], true) {
+                    self.run_adoption_agency(name);
+                }
             }
             Token::EndTag { ref name, .. }
                 if !matches!(
@@ -2876,8 +2963,12 @@ impl TreeBuilder {
     fn handle_after_after_body(&mut self, token: Token, tokenizer: &mut Tokenizer) {
         match token {
             Token::Comment(text) => {
-                let root = self.document.root;
-                self.insert_comment(text, Some(root));
+                let target = if self.is_fragment {
+                    self.open_elements.first().copied()
+                } else {
+                    Some(self.document.root)
+                };
+                self.insert_comment(text, target);
             }
             Token::Character(c) if is_whitespace(c) => {
                 self.handle_in_body(Token::Character(c), tokenizer);
@@ -2978,6 +3069,21 @@ fn is_formatting_tag(tag: &str) -> bool {
             | "tt"
             | "u"
     )
+}
+
+fn is_special_node(doc: &Document, id: NodeId) -> bool {
+    let node = doc.get(id);
+    match node.namespace() {
+        Some(Namespace::Html) => node.tag_name().is_some_and(is_special_element),
+        Some(Namespace::MathMl) => matches!(
+            node.tag_name(),
+            Some("mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
+        ),
+        Some(Namespace::Svg) => {
+            matches!(node.tag_name(), Some("foreignObject" | "desc" | "title"))
+        }
+        None => false,
+    }
 }
 
 fn is_special_element(tag: &str) -> bool {
@@ -3167,6 +3273,36 @@ fn is_foreign_breakout_tag(tag: &str) -> bool {
 }
 
 fn adjust_svg_tag_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("fe") {
+        let suffix = match rest {
+            "blend" => "feBlend",
+            "colormatrix" => "feColorMatrix",
+            "componenttransfer" => "feComponentTransfer",
+            "composite" => "feComposite",
+            "convolvematrix" => "feConvolveMatrix",
+            "diffuselighting" => "feDiffuseLighting",
+            "displacementmap" => "feDisplacementMap",
+            "distantlight" => "feDistantLight",
+            "flood" => "feFlood",
+            "funca" => "feFuncA",
+            "funcb" => "feFuncB",
+            "funcg" => "feFuncG",
+            "funcr" => "feFuncR",
+            "gaussianblur" => "feGaussianBlur",
+            "image" => "feImage",
+            "merge" => "feMerge",
+            "mergenode" => "feMergeNode",
+            "morphology" => "feMorphology",
+            "offset" => "feOffset",
+            "pointlight" => "fePointLight",
+            "specularlighting" => "feSpecularLighting",
+            "spotlight" => "feSpotLight",
+            "tile" => "feTile",
+            "turbulence" => "feTurbulence",
+            _ => name,
+        };
+        return suffix.to_string();
+    }
     let adjusted = match name {
         "altglyph" => "altGlyph",
         "altglyphdef" => "altGlyphDef",
@@ -3175,15 +3311,6 @@ fn adjust_svg_tag_name(name: &str) -> String {
         "animatemotion" => "animateMotion",
         "animatetransform" => "animateTransform",
         "clippath" => "clipPath",
-        "feblend" => "feBlend",
-        "fecolormatrix" => "feColorMatrix",
-        "fecomposite" => "feComposite",
-        "feflood" => "feFlood",
-        "fegaussianblur" => "feGaussianBlur",
-        "feimage" => "feImage",
-        "femerge" => "feMerge",
-        "femergenode" => "feMergeNode",
-        "feoffset" => "feOffset",
         "foreignobject" => "foreignObject",
         "glyphref" => "glyphRef",
         "lineargradient" => "linearGradient",
