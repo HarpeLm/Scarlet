@@ -246,6 +246,13 @@ impl TreeBuilder {
     fn insert_text(&mut self, c: char) {
         let mut buf = [0u8; 4];
         let s = c.encode_utf8(&mut buf);
+        self.insert_text_str(s);
+    }
+
+    fn insert_text_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
         let (parent, before) = self.appropriate_insertion_place();
         if let Some(ref_child) = before {
             // Foster-parented text: fusionner avec le nœud Text juste avant `ref_child` si possible.
@@ -564,9 +571,7 @@ impl TreeBuilder {
                     FormattingEntry::Marker => continue,
                 };
 
-                let new_elem = self
-                    .document
-                    .create_element(tag_name.clone(), attributes.clone());
+                let new_elem = self.document.create_element(&tag_name, attributes.clone());
                 self.active_formatting[a_idx] = FormattingEntry::Element {
                     node_id: new_elem,
                     tag_name,
@@ -602,9 +607,7 @@ impl TreeBuilder {
                 FormattingEntry::Marker => return,
             };
 
-            let new_fmt = self
-                .document
-                .create_element(subj_tag.clone(), subj_attrs.clone());
+            let new_fmt = self.document.create_element(&subj_tag, subj_attrs.clone());
             let children_to_move: Vec<NodeId> = self.document.get(furthest_block).children.clone();
             for child in children_to_move {
                 self.document.append_child(new_fmt, child);
@@ -792,7 +795,7 @@ impl TreeBuilder {
             return false;
         }
         if self.is_mathml_text_integration_point(adj) {
-            if matches!(token, Token::Character(_)) {
+            if matches!(token, Token::Character(_) | Token::Characters(_)) {
                 return false;
             }
             if let Token::StartTag { name, .. } = token
@@ -808,7 +811,10 @@ impl TreeBuilder {
             return false;
         }
         if self.is_html_integration_point(adj)
-            && matches!(token, Token::StartTag { .. } | Token::Character(_))
+            && matches!(
+                token,
+                Token::StartTag { .. } | Token::Character(_) | Token::Characters(_)
+            )
         {
             return false;
         }
@@ -823,6 +829,12 @@ impl TreeBuilder {
                     self.frameset_ok = false;
                 }
                 self.insert_text(c);
+            }
+            Token::Characters(s) => {
+                if s.bytes().any(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b' ')) {
+                    self.frameset_ok = false;
+                }
+                self.insert_text_str(&s);
             }
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
@@ -898,15 +910,15 @@ impl TreeBuilder {
                         break;
                     }
                     let node = self.document.get(id);
+                    if node.namespace() == Some(Namespace::Html) {
+                        self.process_token_as_html(token, tokenizer);
+                        return;
+                    }
                     if node
                         .tag_name()
                         .is_some_and(|t| t.eq_ignore_ascii_case(name))
                     {
                         self.open_elements.truncate(idx);
-                        return;
-                    }
-                    if node.namespace() == Some(Namespace::Html) {
-                        self.process_token_as_html(token, tokenizer);
                         return;
                     }
                 }
@@ -924,6 +936,24 @@ impl TreeBuilder {
     }
 
     fn process_token_as_html(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+        if let Token::Characters(ref s) = token
+            && !matches!(
+                self.mode,
+                InsertionMode::InBody
+                    | InsertionMode::Text
+                    | InsertionMode::InTableText
+                    | InsertionMode::InSelect
+                    | InsertionMode::InSelectInTable
+                    | InsertionMode::InTemplate
+                    | InsertionMode::InCaption
+                    | InsertionMode::InCell
+            )
+        {
+            for c in s.chars() {
+                self.process_token_as_html(Token::Character(c), tokenizer);
+            }
+            return;
+        }
         match self.mode {
             InsertionMode::Initial => self.handle_initial(token, tokenizer),
             InsertionMode::BeforeHtml => self.handle_before_html(token, tokenizer),
@@ -1170,7 +1200,6 @@ impl TreeBuilder {
 
     fn handle_after_head(&mut self, token: Token, tokenizer: &mut Tokenizer) {
         match token {
-            Token::Character('\0') => {}
             Token::Character(c) if is_whitespace(c) => self.insert_text(c),
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
@@ -1229,6 +1258,15 @@ impl TreeBuilder {
                 self.ignore_next_lf = false;
                 self.insert_text(c);
             }
+            Token::Characters(s) => {
+                let slice = if self.ignore_next_lf {
+                    self.ignore_next_lf = false;
+                    s.strip_prefix('\n').unwrap_or(&s)
+                } else {
+                    &s
+                };
+                self.insert_text_str(slice);
+            }
             Token::EndOfFile => {
                 self.open_elements.pop();
                 self.mode = self.original_mode;
@@ -1258,6 +1296,24 @@ impl TreeBuilder {
                 self.reconstruct_active_formatting();
                 self.frameset_ok = false;
                 self.insert_text(c);
+            }
+            Token::Characters(s) => {
+                let slice = if self.ignore_next_lf {
+                    self.ignore_next_lf = false;
+                    s.strip_prefix('\n').unwrap_or(&s)
+                } else {
+                    &s
+                };
+                if !slice.is_empty() {
+                    self.reconstruct_active_formatting();
+                    if slice
+                        .bytes()
+                        .any(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b' '))
+                    {
+                        self.frameset_ok = false;
+                    }
+                    self.insert_text_str(slice);
+                }
             }
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
@@ -2083,6 +2139,9 @@ impl TreeBuilder {
             Token::Character(c) => {
                 self.pending_table_chars.push(c);
             }
+            Token::Characters(s) => {
+                self.pending_table_chars.push_str(&s);
+            }
             other => {
                 let pending = std::mem::take(&mut self.pending_table_chars);
                 let has_non_ws = pending.chars().any(|c| !is_whitespace(c));
@@ -2365,6 +2424,7 @@ impl TreeBuilder {
         match token {
             Token::Character('\0') => {}
             Token::Character(c) => self.insert_text(c),
+            Token::Characters(s) => self.insert_text_str(&s),
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
             Token::StartTag {
@@ -2517,7 +2577,10 @@ impl TreeBuilder {
 
     fn handle_in_template(&mut self, token: Token, tokenizer: &mut Tokenizer) {
         match token {
-            Token::Character(_) | Token::Comment(_) | Token::Doctype { .. } => {
+            Token::Character(_)
+            | Token::Characters(_)
+            | Token::Comment(_)
+            | Token::Doctype { .. } => {
                 self.handle_in_body(token, tokenizer);
             }
             Token::StartTag { ref name, .. }
