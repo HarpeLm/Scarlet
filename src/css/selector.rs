@@ -81,6 +81,13 @@ pub enum PseudoClass {
     Visited,
 }
 
+/// Pseudo-élément CSS3 (`::before`, `::after`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
 /// Sélecteur simple (un composant élémentaire).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SimpleSelector {
@@ -108,6 +115,7 @@ pub struct CompoundSelector {
 pub struct ComplexSelector {
     pub compounds: Vec<CompoundSelector>,
     pub combinators: Vec<Combinator>,
+    pub pseudo_element: Option<PseudoElement>,
 }
 
 /// Liste de sélecteurs séparés par des virgules (`div, .card > p`).
@@ -192,14 +200,32 @@ impl CompoundSelector {
 
 impl ComplexSelector {
     pub fn specificity(&self) -> Specificity {
-        self.compounds
+        let base = self
+            .compounds
             .iter()
-            .fold(Specificity::default(), |acc, c| acc + c.specificity())
+            .fold(Specificity::default(), |acc, c| acc + c.specificity());
+        if self.pseudo_element.is_some() {
+            base + Specificity(0, 0, 1)
+        } else {
+            base
+        }
     }
 
-    /// Vérifie de droite à gauche si le sélecteur complexe correspond à `node`.
+    /// Vérifie de droite à gauche si le sélecteur complexe correspond à `node` (hors pseudo-élément).
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        if self.compounds.is_empty() {
+        if self.pseudo_element.is_some() || self.compounds.is_empty() {
+            return false;
+        }
+        self.matches_at(doc, node, self.compounds.len() - 1)
+    }
+
+    pub fn matches_for_pseudo(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+    ) -> bool {
+        if self.pseudo_element != pseudo || self.compounds.is_empty() {
             return false;
         }
         self.matches_at(doc, node, self.compounds.len() - 1)
@@ -258,9 +284,18 @@ impl SelectorList {
 
     /// Retourne la plus grande spécificité parmi les sélecteurs qui correspondent à `node`.
     pub fn max_matching_specificity(&self, doc: &Document, node: NodeId) -> Option<Specificity> {
+        self.max_matching_specificity_for_pseudo(doc, node, None)
+    }
+
+    pub fn max_matching_specificity_for_pseudo(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<Specificity> {
         self.selectors
             .iter()
-            .filter(|s| s.matches(doc, node))
+            .filter(|s| s.matches_for_pseudo(doc, node, pseudo))
             .map(ComplexSelector::specificity)
             .max()
     }
@@ -485,7 +520,7 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn parse_complex(&mut self) -> Result<ComplexSelector, ()> {
-        let first = self.parse_compound()?;
+        let (first, mut pseudo_element) = self.parse_compound_with_pseudo()?;
         let mut compounds = vec![first];
         let mut combinators = Vec::new();
 
@@ -494,26 +529,46 @@ impl<'a> SelectorParser<'a> {
             match self.peek() {
                 None | Some(CssToken::Comma) => break,
                 Some(CssToken::Delim('>')) => {
+                    if pseudo_element.is_some() {
+                        return Err(());
+                    }
                     self.pos += 1;
                     self.skip_whitespace();
                     combinators.push(Combinator::Child);
-                    compounds.push(self.parse_compound()?);
+                    let (c, pe) = self.parse_compound_with_pseudo()?;
+                    pseudo_element = pe;
+                    compounds.push(c);
                 }
                 Some(CssToken::Delim('+')) => {
+                    if pseudo_element.is_some() {
+                        return Err(());
+                    }
                     self.pos += 1;
                     self.skip_whitespace();
                     combinators.push(Combinator::AdjacentSibling);
-                    compounds.push(self.parse_compound()?);
+                    let (c, pe) = self.parse_compound_with_pseudo()?;
+                    pseudo_element = pe;
+                    compounds.push(c);
                 }
                 Some(CssToken::Delim('~')) => {
+                    if pseudo_element.is_some() {
+                        return Err(());
+                    }
                     self.pos += 1;
                     self.skip_whitespace();
                     combinators.push(Combinator::GeneralSibling);
-                    compounds.push(self.parse_compound()?);
+                    let (c, pe) = self.parse_compound_with_pseudo()?;
+                    pseudo_element = pe;
+                    compounds.push(c);
                 }
                 Some(_) if had_ws => {
+                    if pseudo_element.is_some() {
+                        return Err(());
+                    }
                     combinators.push(Combinator::Descendant);
-                    compounds.push(self.parse_compound()?);
+                    let (c, pe) = self.parse_compound_with_pseudo()?;
+                    pseudo_element = pe;
+                    compounds.push(c);
                 }
                 Some(_) => return Err(()),
             }
@@ -522,11 +577,15 @@ impl<'a> SelectorParser<'a> {
         Ok(ComplexSelector {
             compounds,
             combinators,
+            pseudo_element,
         })
     }
 
-    fn parse_compound(&mut self) -> Result<CompoundSelector, ()> {
+    fn parse_compound_with_pseudo(
+        &mut self,
+    ) -> Result<(CompoundSelector, Option<PseudoElement>), ()> {
         let mut parts = Vec::new();
+        let mut pseudo_element = None;
 
         match self.peek() {
             Some(CssToken::Delim('*')) => {
@@ -557,16 +616,38 @@ impl<'a> SelectorParser<'a> {
                     parts.push(self.parse_attribute()?);
                 }
                 Some(CssToken::Colon) => {
-                    parts.push(self.parse_pseudo_class()?);
+                    if matches!(self.tokens.get(self.pos + 1), Some(CssToken::Colon)) {
+                        self.pos += 2;
+                        let Some(CssToken::Ident(name)) = self.consume() else {
+                            return Err(());
+                        };
+                        pseudo_element = Some(match name.to_ascii_lowercase().as_str() {
+                            "before" => PseudoElement::Before,
+                            "after" => PseudoElement::After,
+                            _ => return Err(()),
+                        });
+                    } else if let Some(CssToken::Ident(name)) = self.tokens.get(self.pos + 1)
+                        && matches!(name.to_ascii_lowercase().as_str(), "before" | "after")
+                    {
+                        let pe = if name.eq_ignore_ascii_case("before") {
+                            PseudoElement::Before
+                        } else {
+                            PseudoElement::After
+                        };
+                        self.pos += 2;
+                        pseudo_element = Some(pe);
+                    } else {
+                        parts.push(self.parse_pseudo_class()?);
+                    }
                 }
                 _ => break,
             }
         }
 
-        if parts.is_empty() {
+        if parts.is_empty() && pseudo_element.is_none() {
             Err(())
         } else {
-            Ok(CompoundSelector { parts })
+            Ok((CompoundSelector { parts }, pseudo_element))
         }
     }
 
