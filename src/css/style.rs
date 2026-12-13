@@ -61,13 +61,122 @@ pub enum TextDecoration {
     LineThrough,
 }
 
-/// Piste CSS Grid (`px`, `%`, `fr`, `auto`).
+/// Piste CSS Grid (`px`, `%`, `fr`, `minmax`, `auto`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GridTrack {
     Auto,
     Px(f64),
     Percent(f64),
     Fr(f64),
+    MinMax(f64, f64),
+}
+
+/// Placement CSS Grid (`grid-column` / `grid-row`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridPlacement {
+    pub start: Option<i32>,
+    pub end: Option<i32>,
+}
+
+/// Opération `transform` CSS3.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransformOp {
+    Translate(Dimension, Dimension),
+    TranslateX(Dimension),
+    TranslateY(Dimension),
+    Scale(f64, f64),
+    Rotate(f64),
+    Skew(f64, f64),
+}
+
+/// Ombre portée `box-shadow`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub blur: f64,
+    pub spread: f64,
+    pub color: Color,
+    pub inset: bool,
+}
+
+/// Image ou dégradé de fond (`background-image`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum BackgroundImage {
+    #[default]
+    None,
+    Url(String),
+    LinearGradient {
+        angle_deg: f64,
+        stops: Vec<(Color, Option<f64>)>,
+    },
+}
+
+/// Transition CSS3 (`transition`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransitionSpec {
+    pub property: String,
+    pub duration_ms: f64,
+    pub timing: String,
+    pub delay_ms: f64,
+}
+
+/// Animation CSS3 (`animation`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationSpec {
+    pub name: String,
+    pub duration_ms: f64,
+    pub iteration_count: f64,
+    pub timing: String,
+}
+
+/// Règle `@keyframes`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframesRule {
+    pub name: String,
+    pub stops: Vec<(f64, Vec<crate::css::parser::Declaration>)>,
+}
+
+/// Règle `@font-face`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FontFaceRule {
+    pub family: String,
+    pub src: String,
+    pub weight: FontWeight,
+    pub style: FontStyle,
+}
+
+/// Gestion des espaces (`white-space`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhiteSpace {
+    #[default]
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+/// Transformation de casse (`text-transform`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// Curseur souris (`cursor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Cursor {
+    #[default]
+    Auto,
+    Default,
+    Pointer,
+    Text,
+    Move,
+    NotAllowed,
 }
 
 /// Dimension résolue ou automatique (`px`, `%`, `calc(% + px)`, `auto`).
@@ -252,6 +361,9 @@ pub struct ComputedStyle {
     pub line_height: f64,
     pub text_align: TextAlign,
     pub text_decoration: TextDecoration,
+    pub text_transform: TextTransform,
+    pub white_space: WhiteSpace,
+    pub letter_spacing: f64,
 
     // Flexbox
     pub flex_direction: FlexDirection,
@@ -266,8 +378,19 @@ pub struct ComputedStyle {
     // CSS Grid
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
+    pub grid_column: GridPlacement,
+    pub grid_row: GridPlacement,
     pub row_gap: f64,
     pub column_gap: f64,
+
+    // Effets visuels, animations & interactions CSS3
+    pub background_image: BackgroundImage,
+    pub box_shadow: Vec<BoxShadow>,
+    pub transform: Vec<TransformOp>,
+    pub transition: Vec<TransitionSpec>,
+    pub animation: Vec<AnimationSpec>,
+    pub cursor: Cursor,
+    pub pointer_events: bool,
 
     // Pseudo-éléments & Custom Properties (`--var`)
     pub content: Option<String>,
@@ -314,6 +437,9 @@ impl ComputedStyle {
             line_height: 19.2, // 1.2 * 16px
             text_align: TextAlign::Left,
             text_decoration: TextDecoration::None,
+            text_transform: TextTransform::None,
+            white_space: WhiteSpace::Normal,
+            letter_spacing: 0.0,
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::FlexStart,
             align_items: AlignItems::Stretch,
@@ -324,8 +450,17 @@ impl ComputedStyle {
             gap: 0.0,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_column: GridPlacement::default(),
+            grid_row: GridPlacement::default(),
             row_gap: 0.0,
             column_gap: 0.0,
+            background_image: BackgroundImage::None,
+            box_shadow: Vec::new(),
+            transform: Vec::new(),
+            transition: Vec::new(),
+            animation: Vec::new(),
+            cursor: Cursor::Auto,
+            pointer_events: true,
             content: None,
             custom_properties: HashMap::new(),
         }
@@ -342,6 +477,11 @@ impl ComputedStyle {
         style.font_family = parent.font_family.clone();
         style.line_height = parent.line_height;
         style.text_align = parent.text_align;
+        style.text_transform = parent.text_transform;
+        style.white_space = parent.white_space;
+        style.letter_spacing = parent.letter_spacing;
+        style.cursor = parent.cursor;
+        style.pointer_events = parent.pointer_events;
         style.custom_properties = parent.custom_properties.clone();
         style
     }
