@@ -45,6 +45,8 @@ pub enum OpCode {
     Le,
     Gt,
     Ge,
+    In,
+    Instanceof,
 
     Jump(usize),
     JumpIfFalse(usize),
@@ -52,12 +54,15 @@ pub enum OpCode {
     JumpIfNotNullish(usize),
 
     MakeArray(usize),
+    ArrayPush,
+    ArrayExtend,
     MakeObject(usize),
     GetProp,
     SetProp,
 
     MakeClosure(usize),
     Call(usize),
+    CallSpread,
     Return,
 
     PushTry(usize),
@@ -78,6 +83,7 @@ pub enum Constant {
 pub struct FunctionProto {
     pub name: Option<String>,
     pub params: Vec<String>,
+    pub rest_param: Option<String>,
     pub chunk: Chunk,
 }
 
