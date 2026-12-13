@@ -3,9 +3,12 @@ pub mod dom;
 pub mod encoding;
 pub mod entities;
 pub mod input;
+pub mod ipc;
 pub mod js;
 pub mod layout;
+pub mod net;
 pub mod paint;
+pub mod sandbox;
 pub mod tokenizer;
 pub mod tree_builder;
 
