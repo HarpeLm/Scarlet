@@ -151,7 +151,7 @@ fn build_node_box(doc: &Document, node_id: NodeId, styled: &StyledTree) -> Optio
                 return None;
             }
             let box_type = match style.display {
-                Display::Block => BoxType::Block(node_id),
+                Display::Block | Display::Grid => BoxType::Block(node_id),
                 Display::Inline => BoxType::Inline(node_id),
                 Display::InlineBlock => BoxType::InlineBlock(node_id),
                 Display::Flex => BoxType::Flex(node_id),
@@ -169,7 +169,7 @@ fn build_node_box(doc: &Document, node_id: NodeId, styled: &StyledTree) -> Optio
                     layout_box.children.push(child_box);
                 } else {
                     match child_box.style.display {
-                        Display::Block | Display::Flex => {
+                        Display::Block | Display::Flex | Display::Grid => {
                             layout_box.children.push(child_box);
                         }
                         Display::Inline | Display::InlineBlock => {
