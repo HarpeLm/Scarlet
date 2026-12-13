@@ -569,6 +569,9 @@ pub struct Vm {
     natives: Vec<NativeTarget>,
     pub microtasks: VecDeque<(JsValue, Vec<JsValue>)>,
     pub console_output: Vec<String>,
+    pub max_steps: Option<usize>,
+    pub max_heap_objects: Option<usize>,
+    steps_executed: usize,
 }
 
 impl Default for Vm {
@@ -593,6 +596,9 @@ impl Vm {
             natives: Vec::new(),
             microtasks: VecDeque::new(),
             console_output: Vec::new(),
+            max_steps: None,
+            max_heap_objects: None,
+            steps_executed: 0,
         };
         vm.install_builtins();
         vm
@@ -669,6 +675,7 @@ impl Vm {
         program: &Program,
         host: &mut dyn HostBridge,
     ) -> Result<JsValue, String> {
+        self.steps_executed = 0;
         let proto = Rc::new(Compiler::compile_program(program));
         self.frames.push(CallFrame {
             proto,
@@ -710,6 +717,17 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<JsValue, String> {
         while self.frames.len() > stop_depth {
+            self.steps_executed += 1;
+            if let Some(limit) = self.max_steps
+                && self.steps_executed > limit
+            {
+                return Err("limite d'instructions VM dépassée".to_string());
+            }
+            if let Some(max_obj) = self.max_heap_objects
+                && self.heap.live_objects() > max_obj
+            {
+                return Err("limite d'objets tas VM dépassée".to_string());
+            }
             if self.heap.should_collect() {
                 self.collect_garbage();
             }
@@ -785,11 +803,12 @@ impl Vm {
                     let b = self.stack.pop().unwrap_or(JsValue::Undefined);
                     let a = self.stack.pop().unwrap_or(JsValue::Undefined);
                     if matches!(a, JsValue::String(_)) || matches!(b, JsValue::String(_)) {
-                        self.stack.push(JsValue::String(format!(
-                            "{}{}",
-                            a.to_js_string(),
-                            b.to_js_string()
-                        )));
+                        let sa = a.to_js_string();
+                        let sb = b.to_js_string();
+                        if sa.len() + sb.len() > 1_048_576 {
+                            return Err("chaîne JS trop longue".to_string());
+                        }
+                        self.stack.push(JsValue::String(format!("{sa}{sb}")));
                     } else {
                         self.stack
                             .push(JsValue::Number(a.to_number() + b.to_number()));
@@ -1103,6 +1122,9 @@ impl Vm {
                     }
                     Some(HeapObject::Array(items)) => {
                         if let Ok(idx) = key.parse::<usize>() {
+                            if idx >= 65_536 {
+                                return Err("index de tableau trop grand".to_string());
+                            }
                             if idx >= items.len() {
                                 items.resize(idx + 1, JsValue::Undefined);
                             }
