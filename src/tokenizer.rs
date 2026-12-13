@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use crate::dom::{Attribute, intern_attr_name};
 use crate::entities::{MAX_ENTITY_NAME_LEN, lookup_entity};
 use crate::input::InputStream;
@@ -122,20 +120,6 @@ pub enum State {
     NumericCharacterReferenceEnd,
 }
 
-#[derive(Debug, Clone)]
-enum CurrentTag {
-    Start {
-        name: String,
-        attributes: Vec<Attribute>,
-        self_closing: bool,
-    },
-    End {
-        name: String,
-        attributes: Vec<Attribute>,
-        self_closing: bool,
-    },
-}
-
 #[derive(Debug, Clone, Default)]
 struct CurrentDoctype {
     name: Option<String>,
@@ -144,13 +128,95 @@ struct CurrentDoctype {
     force_quirks: bool,
 }
 
+/// Référence empruntée vers un token émis en mode *push* (zéro allocation).
+pub enum TokenRef<'a> {
+    Doctype {
+        name: Option<&'a str>,
+        public_id: Option<&'a str>,
+        system_id: Option<&'a str>,
+        force_quirks: bool,
+    },
+    StartTag {
+        name: &'a str,
+        attributes: &'a mut Vec<Attribute>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: &'a str,
+    },
+    Comment(&'a str),
+    Character(char),
+    Characters(&'a str),
+    EndOfFile,
+}
+
+/// Contrôle renvoyé par le `TokenSink` vers le `Tokenizer` (changement d'état et CDATA).
+#[derive(Debug, Default)]
+pub struct TokenizerControl {
+    pub next_state: Option<State>,
+    pub allow_cdata: bool,
+}
+
+/// Récepteur *push* de tokens HTML5 (modèle `html5ever`, zéro `VecDeque`).
+pub trait TokenSink {
+    fn process_token(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl);
+}
+
+struct VecTokenSink {
+    tokens: Vec<Token>,
+}
+
+impl TokenSink for VecTokenSink {
+    fn process_token(&mut self, token: TokenRef<'_>, _ctrl: &mut TokenizerControl) {
+        let owned = match token {
+            TokenRef::Doctype {
+                name,
+                public_id,
+                system_id,
+                force_quirks,
+            } => Token::Doctype {
+                name: name.map(|s| s.to_string()),
+                public_id: public_id.map(|s| s.to_string()),
+                system_id: system_id.map(|s| s.to_string()),
+                force_quirks,
+            },
+            TokenRef::StartTag {
+                name,
+                attributes,
+                self_closing,
+            } => Token::StartTag {
+                name: name.to_string(),
+                attributes: attributes.clone(),
+                self_closing,
+            },
+            TokenRef::EndTag { name } => Token::EndTag {
+                name: name.to_string(),
+                attributes: Vec::new(),
+                self_closing: false,
+            },
+            TokenRef::Comment(c) => Token::Comment(c.to_string()),
+            TokenRef::Character(c) => Token::Character(c),
+            TokenRef::Characters(s) => {
+                for c in s.chars() {
+                    self.tokens.push(Token::Character(c));
+                }
+                return;
+            }
+            TokenRef::EndOfFile => Token::EndOfFile,
+        };
+        self.tokens.push(owned);
+    }
+}
+
 /// Machine à états du Tokenizer HTML5.
-pub struct Tokenizer {
-    stream: InputStream,
+pub struct Tokenizer<'a> {
+    stream: InputStream<'a>,
     state: State,
     return_state: State,
-    pending_tokens: VecDeque<Token>,
-    current_tag: Option<CurrentTag>,
+    tag_is_end: bool,
+    tag_self_closing: bool,
+    tag_name: String,
+    tag_attrs: Vec<Attribute>,
     current_attr_name: String,
     current_attr_value: String,
     current_attr_duplicate: bool,
@@ -163,23 +229,27 @@ pub struct Tokenizer {
     pub allow_cdata: bool,
 }
 
-impl Tokenizer {
-    pub fn new(input: &str) -> Self {
-        Self::from_stream(InputStream::new(input))
-    }
-
+impl Tokenizer<'static> {
     /// Crée un `Tokenizer` en mode streaming incrémental.
     pub fn new_streaming() -> Self {
         Self::from_stream(InputStream::new_streaming())
     }
+}
 
-    fn from_stream(stream: InputStream) -> Self {
+impl<'a> Tokenizer<'a> {
+    pub fn new(input: &'a str) -> Self {
+        Self::from_stream(InputStream::new(input))
+    }
+
+    fn from_stream(stream: InputStream<'a>) -> Self {
         Self {
             stream,
             state: State::Data,
             return_state: State::Data,
-            pending_tokens: VecDeque::new(),
-            current_tag: None,
+            tag_is_end: false,
+            tag_self_closing: false,
+            tag_name: String::with_capacity(16),
+            tag_attrs: Vec::with_capacity(8),
             current_attr_name: String::new(),
             current_attr_value: String::new(),
             current_attr_duplicate: false,
@@ -219,116 +289,144 @@ impl Tokenizer {
         self.last_start_tag_name = name.to_string();
     }
 
-    /// Retourne le prochain `Token`, ou `None` si le flux streaming attend plus de données.
-    pub fn try_next_token(&mut self) -> Option<Token> {
+    /// Exécute le Tokenizer jusqu'à `EndOfFile` en poussant les tokens vers `sink`.
+    pub fn run(&mut self, sink: &mut impl TokenSink) {
         let mut steps = 0usize;
-        while self.pending_tokens.is_empty() {
-            if self.eof_emitted {
-                return Some(Token::EndOfFile);
-            }
-            if !self.stream.is_finished() && !self.stream.has_pending_data() {
-                return None;
-            }
+        while !self.eof_emitted {
             steps += 1;
-            if steps > 500_000 {
+            if steps > 5_000_000 {
                 panic!("Infinite loop in tokenizer at state {:?}", self.state);
             }
-            self.step();
+            self.step(sink);
         }
-        self.pending_tokens.pop_front()
     }
 
-    /// Retourne le prochain `Token`.
-    pub fn next_token(&mut self) -> Token {
-        let mut steps = 0usize;
-        while self.pending_tokens.is_empty() {
-            if self.eof_emitted {
-                return Token::EndOfFile;
+    /// Traite les données disponibles en mode streaming sans bloquer sur la fin du flux.
+    pub fn drain(&mut self, sink: &mut impl TokenSink) {
+        while !self.eof_emitted {
+            if !self.stream.is_finished() && !self.stream.has_pending_data() {
+                break;
             }
-            steps += 1;
-            if steps > 500_000 {
-                panic!("Infinite loop in tokenizer at state {:?}", self.state);
-            }
-            self.step();
+            self.step(sink);
         }
-        self.pending_tokens.pop_front().unwrap_or(Token::EndOfFile)
     }
 
     /// Tokenise tout le flux d'un coup (utile pour les tests et le débogage).
     pub fn tokenize_all(&mut self) -> Vec<Token> {
-        let mut tokens = Vec::new();
-        loop {
-            let tok = self.next_token();
-            let is_eof = tok == Token::EndOfFile;
-            tokens.push(tok);
-            if is_eof {
-                break;
-            }
-        }
-        tokens
+        let mut sink = VecTokenSink { tokens: Vec::new() };
+        self.run(&mut sink);
+        sink.tokens
     }
 
-    fn emit(&mut self, token: Token) {
-        if matches!(token, Token::EndOfFile) {
-            self.eof_emitted = true;
+    #[inline]
+    fn dispatch(&mut self, sink: &mut impl TokenSink, token: TokenRef<'_>) {
+        let mut ctrl = TokenizerControl {
+            next_state: None,
+            allow_cdata: self.allow_cdata,
+        };
+        sink.process_token(token, &mut ctrl);
+        if let Some(st) = ctrl.next_state {
+            self.state = st;
         }
-        if let Token::StartTag { ref name, .. } = token {
-            self.last_start_tag_name = name.clone();
-        }
-        self.pending_tokens.push_back(token);
+        self.allow_cdata = ctrl.allow_cdata;
     }
 
-    fn emit_char(&mut self, c: char) {
-        self.emit(Token::Character(c));
+    #[inline]
+    fn emit_char(&mut self, sink: &mut impl TokenSink, c: char) {
+        self.dispatch(sink, TokenRef::Character(c));
     }
 
-    fn emit_current_tag(&mut self) {
+    #[inline]
+    fn emit_chars_range(&mut self, sink: &mut impl TokenSink, start: usize, end: usize) {
+        let mut ctrl = TokenizerControl {
+            next_state: None,
+            allow_cdata: self.allow_cdata,
+        };
+        let s = self.stream.slice(start, end);
+        sink.process_token(TokenRef::Characters(s), &mut ctrl);
+        if let Some(st) = ctrl.next_state {
+            self.state = st;
+        }
+        self.allow_cdata = ctrl.allow_cdata;
+    }
+
+    #[inline]
+    fn emit_eof(&mut self, sink: &mut impl TokenSink) {
+        self.eof_emitted = true;
+        self.dispatch(sink, TokenRef::EndOfFile);
+    }
+
+    fn emit_current_tag(&mut self, sink: &mut impl TokenSink) {
         self.finish_current_attribute();
-        if let Some(tag) = self.current_tag.take() {
-            match tag {
-                CurrentTag::Start {
-                    name,
-                    attributes,
-                    self_closing,
-                } => self.emit(Token::StartTag {
-                    name,
-                    attributes,
-                    self_closing,
-                }),
-                CurrentTag::End {
-                    name,
-                    attributes,
-                    self_closing,
-                } => {
-                    if !attributes.is_empty() {
-                        self.error("end-tag-with-attributes");
-                    }
-                    if self_closing {
-                        self.error("end-tag-with-trailing-solidus");
-                    }
-                    self.emit(Token::EndTag {
-                        name,
-                        attributes,
-                        self_closing,
-                    });
-                }
+        if !self.tag_is_end {
+            self.last_start_tag_name.clear();
+            self.last_start_tag_name.push_str(&self.tag_name);
+            let mut ctrl = TokenizerControl {
+                next_state: None,
+                allow_cdata: self.allow_cdata,
+            };
+            sink.process_token(
+                TokenRef::StartTag {
+                    name: &self.tag_name,
+                    attributes: &mut self.tag_attrs,
+                    self_closing: self.tag_self_closing,
+                },
+                &mut ctrl,
+            );
+            if let Some(st) = ctrl.next_state {
+                self.state = st;
             }
+            self.allow_cdata = ctrl.allow_cdata;
+            self.tag_attrs.clear();
+        } else {
+            if !self.tag_attrs.is_empty() {
+                self.error("end-tag-with-attributes");
+                self.tag_attrs.clear();
+            }
+            if self.tag_self_closing {
+                self.error("end-tag-with-trailing-solidus");
+            }
+            let mut ctrl = TokenizerControl {
+                next_state: None,
+                allow_cdata: self.allow_cdata,
+            };
+            sink.process_token(
+                TokenRef::EndTag {
+                    name: &self.tag_name,
+                },
+                &mut ctrl,
+            );
+            if let Some(st) = ctrl.next_state {
+                self.state = st;
+            }
+            self.allow_cdata = ctrl.allow_cdata;
         }
     }
 
-    fn emit_current_comment(&mut self) {
-        let comment = std::mem::take(&mut self.current_comment);
-        self.emit(Token::Comment(comment));
+    fn emit_current_comment(&mut self, sink: &mut impl TokenSink) {
+        let mut ctrl = TokenizerControl {
+            next_state: None,
+            allow_cdata: self.allow_cdata,
+        };
+        sink.process_token(TokenRef::Comment(&self.current_comment), &mut ctrl);
+        if let Some(st) = ctrl.next_state {
+            self.state = st;
+        }
+        self.allow_cdata = ctrl.allow_cdata;
+        self.current_comment.clear();
     }
 
-    fn emit_current_doctype(&mut self) {
+    fn emit_current_doctype(&mut self, sink: &mut impl TokenSink) {
         let dt = std::mem::take(&mut self.current_doctype);
-        self.emit(Token::Doctype {
-            name: dt.name,
-            public_id: dt.public_id,
-            system_id: dt.system_id,
-            force_quirks: dt.force_quirks,
-        });
+        self.dispatch(
+            sink,
+            TokenRef::Doctype {
+                name: dt.name.as_deref(),
+                public_id: dt.public_id.as_deref(),
+                system_id: dt.system_id.as_deref(),
+                force_quirks: dt.force_quirks,
+            },
+        );
     }
 
     fn error(&mut self, message: &'static str) {
@@ -353,43 +451,36 @@ impl Tokenizer {
         let name = intern_attr_name(&self.current_attr_name);
         self.current_attr_name.clear();
         let value = std::mem::take(&mut self.current_attr_value);
-        if let Some(tag) = &mut self.current_tag {
-            let attrs = match tag {
-                CurrentTag::Start { attributes, .. } | CurrentTag::End { attributes, .. } => {
-                    attributes
-                }
-            };
-            if attrs.iter().any(|a| a.name == name) {
-                self.error("duplicate-attribute");
-            } else {
-                attrs.push(Attribute { name, value });
-            }
+        if self.tag_attrs.iter().any(|a| a.name == name) {
+            self.error("duplicate-attribute");
+        } else {
+            self.tag_attrs.push(Attribute { name, value });
         }
     }
 
+    #[inline]
+    fn start_tag(&mut self, is_end: bool) {
+        self.tag_is_end = is_end;
+        self.tag_self_closing = false;
+        self.tag_name.clear();
+        self.tag_attrs.clear();
+    }
+
+    #[inline]
     fn append_str_to_tag_name(&mut self, s: &str) {
-        if let Some(tag) = &mut self.current_tag {
-            match tag {
-                CurrentTag::Start { name, .. } | CurrentTag::End { name, .. } => name.push_str(s),
-            }
-        }
+        self.tag_name.push_str(s);
     }
 
+    #[inline]
     fn append_to_tag_name(&mut self, c: char) {
-        if let Some(tag) = &mut self.current_tag {
-            match tag {
-                CurrentTag::Start { name, .. } | CurrentTag::End { name, .. } => name.push(c),
-            }
-        }
+        self.tag_name.push(c);
     }
 
+    #[inline]
     fn is_appropriate_end_tag(&self) -> bool {
-        match &self.current_tag {
-            Some(CurrentTag::End { name, .. }) => {
-                !self.last_start_tag_name.is_empty() && name == &self.last_start_tag_name
-            }
-            _ => false,
-        }
+        self.tag_is_end
+            && !self.last_start_tag_name.is_empty()
+            && self.tag_name == self.last_start_tag_name
     }
 
     fn consumed_as_part_of_attribute(&self) -> bool {
@@ -401,30 +492,30 @@ impl Tokenizer {
         )
     }
 
-    fn flush_code_point_to_char_ref_target(&mut self, c: char) {
+    fn flush_code_point_to_char_ref_target(&mut self, sink: &mut impl TokenSink, c: char) {
         if self.consumed_as_part_of_attribute() {
             self.current_attr_value.push(c);
         } else {
-            self.emit_char(c);
+            self.emit_char(sink, c);
         }
     }
 
-    fn flush_temp_buffer_to_char_ref_target(&mut self) {
+    fn flush_temp_buffer_to_char_ref_target(&mut self, sink: &mut impl TokenSink) {
         let buf = std::mem::take(&mut self.temp_buffer);
         if self.consumed_as_part_of_attribute() {
             self.current_attr_value.push_str(&buf);
         } else {
             for c in buf.chars() {
-                self.emit_char(c);
+                self.emit_char(sink, c);
             }
         }
     }
 
-    fn step(&mut self) {
+    fn step(&mut self, sink: &mut impl TokenSink) {
         match self.state {
             State::Data => {
                 if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
-                    self.emit(Token::CharactersRange(start, end));
+                    self.emit_chars_range(sink, start, end);
                     return;
                 }
                 match self.stream.consume() {
@@ -435,16 +526,16 @@ impl Tokenizer {
                     Some('<') => self.state = State::TagOpen,
                     Some('\0') => {
                         self.error("unexpected-null-character");
-                        self.emit_char('\0');
+                        self.emit_char(sink, '\0');
                     }
-                    Some(c) => self.emit_char(c),
-                    None => self.emit(Token::EndOfFile),
+                    Some(c) => self.emit_char(sink, c),
+                    None => self.emit_eof(sink),
                 }
             }
 
             State::Rcdata => {
                 if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
-                    self.emit(Token::CharactersRange(start, end));
+                    self.emit_chars_range(sink, start, end);
                     return;
                 }
                 match self.stream.consume() {
@@ -455,63 +546,59 @@ impl Tokenizer {
                     Some('<') => self.state = State::RcdataLessThanSign,
                     Some('\0') => {
                         self.error("unexpected-null-character");
-                        self.emit_char('\u{FFFD}');
+                        self.emit_char(sink, '\u{FFFD}');
                     }
-                    Some(c) => self.emit_char(c),
-                    None => self.emit(Token::EndOfFile),
+                    Some(c) => self.emit_char(sink, c),
+                    None => self.emit_eof(sink),
                 }
             }
 
             State::Rawtext => {
                 if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
-                    self.emit(Token::CharactersRange(start, end));
+                    self.emit_chars_range(sink, start, end);
                     return;
                 }
                 match self.stream.consume() {
                     Some('<') => self.state = State::RawtextLessThanSign,
                     Some('\0') => {
                         self.error("unexpected-null-character");
-                        self.emit_char('\u{FFFD}');
+                        self.emit_char(sink, '\u{FFFD}');
                     }
-                    Some(c) => self.emit_char(c),
-                    None => self.emit(Token::EndOfFile),
+                    Some(c) => self.emit_char(sink, c),
+                    None => self.emit_eof(sink),
                 }
             }
 
             State::ScriptData => {
                 if let Some((start, end)) = self.stream.consume_plain_ascii_run_range() {
-                    self.emit(Token::CharactersRange(start, end));
+                    self.emit_chars_range(sink, start, end);
                     return;
                 }
                 match self.stream.consume() {
                     Some('<') => self.state = State::ScriptDataLessThanSign,
                     Some('\0') => {
                         self.error("unexpected-null-character");
-                        self.emit_char('\u{FFFD}');
+                        self.emit_char(sink, '\u{FFFD}');
                     }
-                    Some(c) => self.emit_char(c),
-                    None => self.emit(Token::EndOfFile),
+                    Some(c) => self.emit_char(sink, c),
+                    None => self.emit_eof(sink),
                 }
             }
 
             State::Plaintext => match self.stream.consume() {
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                 }
-                Some(c) => self.emit_char(c),
-                None => self.emit(Token::EndOfFile),
+                Some(c) => self.emit_char(sink, c),
+                None => self.emit_eof(sink),
             },
 
             State::TagOpen => match self.stream.consume() {
                 Some('!') => self.state = State::MarkupDeclarationOpen,
                 Some('/') => self.state = State::EndTagOpen,
                 Some(c) if c.is_ascii_alphabetic() => {
-                    self.current_tag = Some(CurrentTag::Start {
-                        name: String::new(),
-                        attributes: Vec::new(),
-                        self_closing: false,
-                    });
+                    self.start_tag(false);
                     self.stream.reconsume();
                     self.state = State::TagName;
                 }
@@ -523,12 +610,12 @@ impl Tokenizer {
                 }
                 None => {
                     self.error("eof-before-tag-name");
-                    self.emit_char('<');
-                    self.emit(Token::EndOfFile);
+                    self.emit_char(sink, '<');
+                    self.emit_eof(sink);
                 }
                 Some(_) => {
                     self.error("invalid-first-character-of-tag-name");
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.stream.reconsume();
                     self.state = State::Data;
                 }
@@ -536,11 +623,7 @@ impl Tokenizer {
 
             State::EndTagOpen => match self.stream.consume() {
                 Some(c) if c.is_ascii_alphabetic() => {
-                    self.current_tag = Some(CurrentTag::End {
-                        name: String::new(),
-                        attributes: Vec::new(),
-                        self_closing: false,
-                    });
+                    self.start_tag(true);
                     self.stream.reconsume();
                     self.state = State::TagName;
                 }
@@ -550,9 +633,9 @@ impl Tokenizer {
                 }
                 None => {
                     self.error("eof-before-tag-name");
-                    self.emit_char('<');
-                    self.emit_char('/');
-                    self.emit(Token::EndOfFile);
+                    self.emit_char(sink, '<');
+                    self.emit_char(sink, '/');
+                    self.emit_eof(sink);
                 }
                 Some(_) => {
                     self.error("invalid-first-character-of-tag-name");
@@ -573,7 +656,7 @@ impl Tokenizer {
                     Some('/') => self.state = State::SelfClosingStartTag,
                     Some('>') => {
                         self.state = State::Data;
-                        self.emit_current_tag();
+                        self.emit_current_tag(sink);
                     }
                     Some(c) if c.is_ascii_uppercase() => {
                         self.append_to_tag_name(c.to_ascii_lowercase());
@@ -585,7 +668,7 @@ impl Tokenizer {
                     Some(c) => self.append_to_tag_name(c),
                     None => {
                         self.error("eof-in-tag");
-                        self.emit(Token::EndOfFile);
+                        self.emit_eof(sink);
                     }
                 }
             }
@@ -597,7 +680,7 @@ impl Tokenizer {
                     self.state = State::RcdataEndTagOpen;
                 }
                 _ => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.stream.reconsume();
                     self.state = State::Rcdata;
                 }
@@ -605,23 +688,19 @@ impl Tokenizer {
 
             State::RcdataEndTagOpen => match self.stream.consume() {
                 Some(c) if c.is_ascii_alphabetic() => {
-                    self.current_tag = Some(CurrentTag::End {
-                        name: String::new(),
-                        attributes: Vec::new(),
-                        self_closing: false,
-                    });
+                    self.start_tag(true);
                     self.stream.reconsume();
                     self.state = State::RcdataEndTagName;
                 }
                 _ => {
-                    self.emit_char('<');
-                    self.emit_char('/');
+                    self.emit_char(sink, '<');
+                    self.emit_char(sink, '/');
                     self.stream.reconsume();
                     self.state = State::Rcdata;
                 }
             },
 
-            State::RcdataEndTagName => self.handle_special_end_tag(State::Rcdata),
+            State::RcdataEndTagName => self.handle_special_end_tag(sink, State::Rcdata),
 
             State::RawtextLessThanSign => match self.stream.consume() {
                 Some('/') => {
@@ -629,7 +708,7 @@ impl Tokenizer {
                     self.state = State::RawtextEndTagOpen;
                 }
                 _ => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.stream.reconsume();
                     self.state = State::Rawtext;
                 }
@@ -637,23 +716,19 @@ impl Tokenizer {
 
             State::RawtextEndTagOpen => match self.stream.consume() {
                 Some(c) if c.is_ascii_alphabetic() => {
-                    self.current_tag = Some(CurrentTag::End {
-                        name: String::new(),
-                        attributes: Vec::new(),
-                        self_closing: false,
-                    });
+                    self.start_tag(true);
                     self.stream.reconsume();
                     self.state = State::RawtextEndTagName;
                 }
                 _ => {
-                    self.emit_char('<');
-                    self.emit_char('/');
+                    self.emit_char(sink, '<');
+                    self.emit_char(sink, '/');
                     self.stream.reconsume();
                     self.state = State::Rawtext;
                 }
             },
 
-            State::RawtextEndTagName => self.handle_special_end_tag(State::Rawtext),
+            State::RawtextEndTagName => self.handle_special_end_tag(sink, State::Rawtext),
 
             State::ScriptDataLessThanSign => match self.stream.consume() {
                 Some('/') => {
@@ -661,12 +736,12 @@ impl Tokenizer {
                     self.state = State::ScriptDataEndTagOpen;
                 }
                 Some('!') => {
-                    self.emit_char('<');
-                    self.emit_char('!');
+                    self.emit_char(sink, '<');
+                    self.emit_char(sink, '!');
                     self.state = State::ScriptDataEscapeStart;
                 }
                 _ => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.stream.reconsume();
                     self.state = State::ScriptData;
                 }
@@ -674,27 +749,23 @@ impl Tokenizer {
 
             State::ScriptDataEndTagOpen => match self.stream.consume() {
                 Some(c) if c.is_ascii_alphabetic() => {
-                    self.current_tag = Some(CurrentTag::End {
-                        name: String::new(),
-                        attributes: Vec::new(),
-                        self_closing: false,
-                    });
+                    self.start_tag(true);
                     self.stream.reconsume();
                     self.state = State::ScriptDataEndTagName;
                 }
                 _ => {
-                    self.emit_char('<');
-                    self.emit_char('/');
+                    self.emit_char(sink, '<');
+                    self.emit_char(sink, '/');
                     self.stream.reconsume();
                     self.state = State::ScriptData;
                 }
             },
 
-            State::ScriptDataEndTagName => self.handle_special_end_tag(State::ScriptData),
+            State::ScriptDataEndTagName => self.handle_special_end_tag(sink, State::ScriptData),
 
             State::ScriptDataEscapeStart => match self.stream.consume() {
                 Some('-') => {
-                    self.emit_char('-');
+                    self.emit_char(sink, '-');
                     self.state = State::ScriptDataEscapeStartDash;
                 }
                 _ => {
@@ -705,7 +776,7 @@ impl Tokenizer {
 
             State::ScriptDataEscapeStartDash => match self.stream.consume() {
                 Some('-') => {
-                    self.emit_char('-');
+                    self.emit_char(sink, '-');
                     self.state = State::ScriptDataEscapedDashDash;
                 }
                 _ => {
@@ -716,61 +787,61 @@ impl Tokenizer {
 
             State::ScriptDataEscaped => match self.stream.consume() {
                 Some('-') => {
-                    self.emit_char('-');
+                    self.emit_char(sink, '-');
                     self.state = State::ScriptDataEscapedDash;
                 }
                 Some('<') => self.state = State::ScriptDataEscapedLessThanSign,
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                 }
-                Some(c) => self.emit_char(c),
+                Some(c) => self.emit_char(sink, c),
                 None => {
                     self.error("eof-in-script-html-comment-like-text");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
             State::ScriptDataEscapedDash => match self.stream.consume() {
                 Some('-') => {
-                    self.emit_char('-');
+                    self.emit_char(sink, '-');
                     self.state = State::ScriptDataEscapedDashDash;
                 }
                 Some('<') => self.state = State::ScriptDataEscapedLessThanSign,
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                     self.state = State::ScriptDataEscaped;
                 }
                 Some(c) => {
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                     self.state = State::ScriptDataEscaped;
                 }
                 None => {
                     self.error("eof-in-script-html-comment-like-text");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
             State::ScriptDataEscapedDashDash => match self.stream.consume() {
-                Some('-') => self.emit_char('-'),
+                Some('-') => self.emit_char(sink, '-'),
                 Some('<') => self.state = State::ScriptDataEscapedLessThanSign,
                 Some('>') => {
-                    self.emit_char('>');
+                    self.emit_char(sink, '>');
                     self.state = State::ScriptData;
                 }
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                     self.state = State::ScriptDataEscaped;
                 }
                 Some(c) => {
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                     self.state = State::ScriptDataEscaped;
                 }
                 None => {
                     self.error("eof-in-script-html-comment-like-text");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -781,12 +852,12 @@ impl Tokenizer {
                 }
                 Some(c) if c.is_ascii_alphabetic() => {
                     self.temp_buffer.clear();
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.stream.reconsume();
                     self.state = State::ScriptDataDoubleEscapeStart;
                 }
                 _ => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.stream.reconsume();
                     self.state = State::ScriptDataEscaped;
                 }
@@ -794,29 +865,25 @@ impl Tokenizer {
 
             State::ScriptDataEscapedEndTagOpen => match self.stream.consume() {
                 Some(c) if c.is_ascii_alphabetic() => {
-                    self.current_tag = Some(CurrentTag::End {
-                        name: String::new(),
-                        attributes: Vec::new(),
-                        self_closing: false,
-                    });
+                    self.start_tag(true);
                     self.stream.reconsume();
                     self.state = State::ScriptDataEscapedEndTagName;
                 }
                 _ => {
-                    self.emit_char('<');
-                    self.emit_char('/');
+                    self.emit_char(sink, '<');
+                    self.emit_char(sink, '/');
                     self.stream.reconsume();
                     self.state = State::ScriptDataEscaped;
                 }
             },
 
             State::ScriptDataEscapedEndTagName => {
-                self.handle_special_end_tag(State::ScriptDataEscaped)
+                self.handle_special_end_tag(sink, State::ScriptDataEscaped)
             }
 
             State::ScriptDataDoubleEscapeStart => match self.stream.consume() {
                 Some(c) if is_whitespace(c) || c == '/' || c == '>' => {
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                     if self.temp_buffer == "script" {
                         self.state = State::ScriptDataDoubleEscaped;
                     } else {
@@ -825,11 +892,11 @@ impl Tokenizer {
                 }
                 Some(c) if c.is_ascii_uppercase() => {
                     self.temp_buffer.push(c.to_ascii_lowercase());
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                 }
                 Some(c) if c.is_ascii_lowercase() => {
                     self.temp_buffer.push(c);
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                 }
                 _ => {
                     self.stream.reconsume();
@@ -839,77 +906,77 @@ impl Tokenizer {
 
             State::ScriptDataDoubleEscaped => match self.stream.consume() {
                 Some('-') => {
-                    self.emit_char('-');
+                    self.emit_char(sink, '-');
                     self.state = State::ScriptDataDoubleEscapedDash;
                 }
                 Some('<') => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.state = State::ScriptDataDoubleEscapedLessThanSign;
                 }
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                 }
-                Some(c) => self.emit_char(c),
+                Some(c) => self.emit_char(sink, c),
                 None => {
                     self.error("eof-in-script-html-comment-like-text");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
             State::ScriptDataDoubleEscapedDash => match self.stream.consume() {
                 Some('-') => {
-                    self.emit_char('-');
+                    self.emit_char(sink, '-');
                     self.state = State::ScriptDataDoubleEscapedDashDash;
                 }
                 Some('<') => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.state = State::ScriptDataDoubleEscapedLessThanSign;
                 }
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                     self.state = State::ScriptDataDoubleEscaped;
                 }
                 Some(c) => {
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                     self.state = State::ScriptDataDoubleEscaped;
                 }
                 None => {
                     self.error("eof-in-script-html-comment-like-text");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
             State::ScriptDataDoubleEscapedDashDash => match self.stream.consume() {
-                Some('-') => self.emit_char('-'),
+                Some('-') => self.emit_char(sink, '-'),
                 Some('<') => {
-                    self.emit_char('<');
+                    self.emit_char(sink, '<');
                     self.state = State::ScriptDataDoubleEscapedLessThanSign;
                 }
                 Some('>') => {
-                    self.emit_char('>');
+                    self.emit_char(sink, '>');
                     self.state = State::ScriptData;
                 }
                 Some('\0') => {
                     self.error("unexpected-null-character");
-                    self.emit_char('\u{FFFD}');
+                    self.emit_char(sink, '\u{FFFD}');
                     self.state = State::ScriptDataDoubleEscaped;
                 }
                 Some(c) => {
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                     self.state = State::ScriptDataDoubleEscaped;
                 }
                 None => {
                     self.error("eof-in-script-html-comment-like-text");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
             State::ScriptDataDoubleEscapedLessThanSign => match self.stream.consume() {
                 Some('/') => {
                     self.temp_buffer.clear();
-                    self.emit_char('/');
+                    self.emit_char(sink, '/');
                     self.state = State::ScriptDataDoubleEscapeEnd;
                 }
                 _ => {
@@ -920,7 +987,7 @@ impl Tokenizer {
 
             State::ScriptDataDoubleEscapeEnd => match self.stream.consume() {
                 Some(c) if is_whitespace(c) || c == '/' || c == '>' => {
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                     if self.temp_buffer == "script" {
                         self.state = State::ScriptDataEscaped;
                     } else {
@@ -929,11 +996,11 @@ impl Tokenizer {
                 }
                 Some(c) if c.is_ascii_uppercase() => {
                     self.temp_buffer.push(c.to_ascii_lowercase());
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                 }
                 Some(c) if c.is_ascii_lowercase() => {
                     self.temp_buffer.push(c);
-                    self.emit_char(c);
+                    self.emit_char(sink, c);
                 }
                 _ => {
                     self.stream.reconsume();
@@ -990,11 +1057,11 @@ impl Tokenizer {
                 Some('=') => self.state = State::BeforeAttributeValue,
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_tag();
+                    self.emit_current_tag(sink);
                 }
                 None => {
                     self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
                 Some(_) => {
                     self.start_new_attribute();
@@ -1010,7 +1077,7 @@ impl Tokenizer {
                 Some('>') => {
                     self.error("missing-attribute-value");
                     self.state = State::Data;
-                    self.emit_current_tag();
+                    self.emit_current_tag(sink);
                 }
                 _ => {
                     self.stream.reconsume();
@@ -1036,7 +1103,7 @@ impl Tokenizer {
                     Some(c) => self.current_attr_value.push(c),
                     None => {
                         self.error("eof-in-tag");
-                        self.emit(Token::EndOfFile);
+                        self.emit_eof(sink);
                     }
                 }
             }
@@ -1054,7 +1121,7 @@ impl Tokenizer {
                 Some(c) => self.current_attr_value.push(c),
                 None => {
                     self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1066,7 +1133,7 @@ impl Tokenizer {
                 }
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_tag();
+                    self.emit_current_tag(sink);
                 }
                 Some('\0') => {
                     self.error("unexpected-null-character");
@@ -1079,7 +1146,7 @@ impl Tokenizer {
                 Some(c) => self.current_attr_value.push(c),
                 None => {
                     self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1088,11 +1155,11 @@ impl Tokenizer {
                 Some('/') => self.state = State::SelfClosingStartTag,
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_tag();
+                    self.emit_current_tag(sink);
                 }
                 None => {
                     self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
                 Some(_) => {
                     self.error("missing-whitespace-between-attributes");
@@ -1103,18 +1170,13 @@ impl Tokenizer {
 
             State::SelfClosingStartTag => match self.stream.consume() {
                 Some('>') => {
-                    if let Some(tag) = &mut self.current_tag {
-                        match tag {
-                            CurrentTag::Start { self_closing, .. }
-                            | CurrentTag::End { self_closing, .. } => *self_closing = true,
-                        }
-                    }
+                    self.tag_self_closing = true;
                     self.state = State::Data;
-                    self.emit_current_tag();
+                    self.emit_current_tag(sink);
                 }
                 None => {
                     self.error("eof-in-tag");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
                 Some(_) => {
                     self.error("unexpected-solidus-in-tag");
@@ -1127,11 +1189,11 @@ impl Tokenizer {
             State::BogusComment => match self.stream.consume() {
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_comment();
+                    self.emit_current_comment(sink);
                 }
                 None => {
-                    self.emit_current_comment();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_comment(sink);
+                    self.emit_eof(sink);
                 }
                 Some('\0') => {
                     self.error("unexpected-null-character");
@@ -1160,28 +1222,28 @@ impl Tokenizer {
 
             State::CdataSection => match self.stream.consume() {
                 Some(']') => self.state = State::CdataSectionBracket,
-                Some(c) => self.emit_char(c),
+                Some(c) => self.emit_char(sink, c),
                 None => {
                     self.error("eof-in-cdata");
-                    self.emit(Token::EndOfFile);
+                    self.emit_eof(sink);
                 }
             },
 
             State::CdataSectionBracket => match self.stream.consume() {
                 Some(']') => self.state = State::CdataSectionEnd,
                 _ => {
-                    self.emit_char(']');
+                    self.emit_char(sink, ']');
                     self.stream.reconsume();
                     self.state = State::CdataSection;
                 }
             },
 
             State::CdataSectionEnd => match self.stream.consume() {
-                Some(']') => self.emit_char(']'),
+                Some(']') => self.emit_char(sink, ']'),
                 Some('>') => self.state = State::Data,
                 _ => {
-                    self.emit_char(']');
-                    self.emit_char(']');
+                    self.emit_char(sink, ']');
+                    self.emit_char(sink, ']');
                     self.stream.reconsume();
                     self.state = State::CdataSection;
                 }
@@ -1192,7 +1254,7 @@ impl Tokenizer {
                 Some('>') => {
                     self.error("abrupt-closing-of-empty-comment");
                     self.state = State::Data;
-                    self.emit_current_comment();
+                    self.emit_current_comment(sink);
                 }
                 _ => {
                     self.stream.reconsume();
@@ -1205,12 +1267,12 @@ impl Tokenizer {
                 Some('>') => {
                     self.error("abrupt-closing-of-empty-comment");
                     self.state = State::Data;
-                    self.emit_current_comment();
+                    self.emit_current_comment(sink);
                 }
                 None => {
                     self.error("eof-in-comment");
-                    self.emit_current_comment();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_comment(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.current_comment.push('-');
@@ -1232,8 +1294,8 @@ impl Tokenizer {
                 Some(c) => self.current_comment.push(c),
                 None => {
                     self.error("eof-in-comment");
-                    self.emit_current_comment();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_comment(sink);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1281,8 +1343,8 @@ impl Tokenizer {
                 Some('-') => self.state = State::CommentEnd,
                 None => {
                     self.error("eof-in-comment");
-                    self.emit_current_comment();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_comment(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.current_comment.push('-');
@@ -1294,14 +1356,14 @@ impl Tokenizer {
             State::CommentEnd => match self.stream.consume() {
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_comment();
+                    self.emit_current_comment(sink);
                 }
                 Some('!') => self.state = State::CommentEndBang,
                 Some('-') => self.current_comment.push('-'),
                 None => {
                     self.error("eof-in-comment");
-                    self.emit_current_comment();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_comment(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.current_comment.push_str("--");
@@ -1318,12 +1380,12 @@ impl Tokenizer {
                 Some('>') => {
                     self.error("incorrectly-closed-comment");
                     self.state = State::Data;
-                    self.emit_current_comment();
+                    self.emit_current_comment(sink);
                 }
                 None => {
                     self.error("eof-in-comment");
-                    self.emit_current_comment();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_comment(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.current_comment.push_str("--!");
@@ -1344,8 +1406,8 @@ impl Tokenizer {
                         force_quirks: true,
                         ..Default::default()
                     };
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-whitespace-before-doctype-name");
@@ -1378,7 +1440,7 @@ impl Tokenizer {
                         ..Default::default()
                     };
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
@@ -1386,8 +1448,8 @@ impl Tokenizer {
                         force_quirks: true,
                         ..Default::default()
                     };
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 Some(c) => {
                     self.current_doctype = CurrentDoctype {
@@ -1402,7 +1464,7 @@ impl Tokenizer {
                 Some(c) if is_whitespace(c) => self.state = State::AfterDoctypeName,
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some(c) if c.is_ascii_uppercase() => {
                     if let Some(name) = &mut self.current_doctype.name {
@@ -1423,8 +1485,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1432,13 +1494,13 @@ impl Tokenizer {
                 Some(c) if is_whitespace(c) => {}
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.stream.reconsume();
@@ -1472,13 +1534,13 @@ impl Tokenizer {
                     self.error("missing-doctype-public-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-quote-before-doctype-public-identifier");
@@ -1501,13 +1563,13 @@ impl Tokenizer {
                     self.error("missing-doctype-public-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-quote-before-doctype-public-identifier");
@@ -1528,7 +1590,7 @@ impl Tokenizer {
                     self.error("abrupt-doctype-public-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some(c) => {
                     if let Some(id) = &mut self.current_doctype.public_id {
@@ -1538,8 +1600,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1555,7 +1617,7 @@ impl Tokenizer {
                     self.error("abrupt-doctype-public-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some(c) => {
                     if let Some(id) = &mut self.current_doctype.public_id {
@@ -1565,8 +1627,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1576,7 +1638,7 @@ impl Tokenizer {
                 }
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some('"') => {
                     self.error("missing-whitespace-between-doctype-public-and-system-identifiers");
@@ -1591,8 +1653,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-quote-before-doctype-system-identifier");
@@ -1605,7 +1667,7 @@ impl Tokenizer {
                 Some(c) if is_whitespace(c) => {}
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some('"') => {
                     self.current_doctype.system_id = Some(String::new());
@@ -1618,8 +1680,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-quote-before-doctype-system-identifier");
@@ -1644,13 +1706,13 @@ impl Tokenizer {
                     self.error("missing-doctype-system-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-quote-before-doctype-system-identifier");
@@ -1673,13 +1735,13 @@ impl Tokenizer {
                     self.error("missing-doctype-system-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("missing-quote-before-doctype-system-identifier");
@@ -1700,7 +1762,7 @@ impl Tokenizer {
                     self.error("abrupt-doctype-system-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some(c) => {
                     if let Some(id) = &mut self.current_doctype.system_id {
@@ -1710,8 +1772,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1727,7 +1789,7 @@ impl Tokenizer {
                     self.error("abrupt-doctype-system-identifier");
                     self.current_doctype.force_quirks = true;
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 Some(c) => {
                     if let Some(id) = &mut self.current_doctype.system_id {
@@ -1737,8 +1799,8 @@ impl Tokenizer {
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
             },
 
@@ -1746,13 +1808,13 @@ impl Tokenizer {
                 Some(c) if is_whitespace(c) => {}
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
                     self.error("eof-in-doctype");
                     self.current_doctype.force_quirks = true;
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {
                     self.error("unexpected-character-after-doctype-system-identifier");
@@ -1763,11 +1825,11 @@ impl Tokenizer {
             State::BogusDoctype => match self.stream.consume() {
                 Some('>') => {
                     self.state = State::Data;
-                    self.emit_current_doctype();
+                    self.emit_current_doctype(sink);
                 }
                 None => {
-                    self.emit_current_doctype();
-                    self.emit(Token::EndOfFile);
+                    self.emit_current_doctype(sink);
+                    self.emit_eof(sink);
                 }
                 _ => {}
             },
@@ -1786,7 +1848,7 @@ impl Tokenizer {
                         self.state = State::NumericCharacterReference;
                     }
                     _ => {
-                        self.flush_temp_buffer_to_char_ref_target();
+                        self.flush_temp_buffer_to_char_ref_target(sink);
                         self.stream.reconsume();
                         self.state = self.return_state;
                     }
@@ -1824,25 +1886,25 @@ impl Tokenizer {
                         && matches!(self.stream.peek(), Some(c) if c == '=' || c.is_ascii_alphanumeric())
                     {
                         self.temp_buffer.push_str(key);
-                        self.flush_temp_buffer_to_char_ref_target();
+                        self.flush_temp_buffer_to_char_ref_target(sink);
                     } else {
                         if !ends_with_semi {
                             self.error("missing-semicolon-after-character-reference");
                         }
                         for ch in decoded.chars() {
-                            self.flush_code_point_to_char_ref_target(ch);
+                            self.flush_code_point_to_char_ref_target(sink, ch);
                         }
                     }
                     self.state = self.return_state;
                 } else {
-                    self.flush_temp_buffer_to_char_ref_target();
+                    self.flush_temp_buffer_to_char_ref_target(sink);
                     self.state = State::AmbiguousAmpersand;
                 }
             }
 
             State::AmbiguousAmpersand => match self.stream.consume() {
                 Some(c) if c.is_ascii_alphanumeric() => {
-                    self.flush_code_point_to_char_ref_target(c);
+                    self.flush_code_point_to_char_ref_target(sink, c);
                 }
                 Some(';') => {
                     self.error("unknown-named-character-reference");
@@ -1872,7 +1934,7 @@ impl Tokenizer {
                 }
                 _ => {
                     self.error("absence-of-digits-in-numeric-character-reference");
-                    self.flush_temp_buffer_to_char_ref_target();
+                    self.flush_temp_buffer_to_char_ref_target(sink);
                     self.state = self.return_state;
                 }
             },
@@ -1883,7 +1945,7 @@ impl Tokenizer {
                 }
                 _ => {
                     self.error("absence-of-digits-in-numeric-character-reference");
-                    self.flush_temp_buffer_to_char_ref_target();
+                    self.flush_temp_buffer_to_char_ref_target(sink);
                     self.state = self.return_state;
                 }
             },
@@ -1904,7 +1966,7 @@ impl Tokenizer {
                     self.error("missing-semicolon-after-character-reference");
                 }
                 let ch = decode_numeric_code_point(value);
-                self.flush_code_point_to_char_ref_target(ch);
+                self.flush_code_point_to_char_ref_target(sink, ch);
                 self.state = self.return_state;
             }
 
@@ -1924,7 +1986,7 @@ impl Tokenizer {
                     self.error("missing-semicolon-after-character-reference");
                 }
                 let ch = decode_numeric_code_point(value);
-                self.flush_code_point_to_char_ref_target(ch);
+                self.flush_code_point_to_char_ref_target(sink, ch);
                 self.state = self.return_state;
             }
 
@@ -1934,7 +1996,7 @@ impl Tokenizer {
         }
     }
 
-    fn handle_special_end_tag(&mut self, fallback_state: State) {
+    fn handle_special_end_tag(&mut self, sink: &mut impl TokenSink, fallback_state: State) {
         match self.stream.consume() {
             Some(c) if is_whitespace(c) && self.is_appropriate_end_tag() => {
                 self.state = State::BeforeAttributeName;
@@ -1944,7 +2006,7 @@ impl Tokenizer {
             }
             Some('>') if self.is_appropriate_end_tag() => {
                 self.state = State::Data;
-                self.emit_current_tag();
+                self.emit_current_tag(sink);
             }
             Some(c) if c.is_ascii_uppercase() => {
                 self.append_to_tag_name(c.to_ascii_lowercase());
@@ -1955,12 +2017,11 @@ impl Tokenizer {
                 self.temp_buffer.push(c);
             }
             _ => {
-                self.current_tag = None;
-                self.emit_char('<');
-                self.emit_char('/');
+                self.emit_char(sink, '<');
+                self.emit_char(sink, '/');
                 let buf = std::mem::take(&mut self.temp_buffer);
                 for ch in buf.chars() {
-                    self.emit_char(ch);
+                    self.emit_char(sink, ch);
                 }
                 self.stream.reconsume();
                 self.state = fallback_state;
@@ -2037,17 +2098,16 @@ mod tests {
                 self_closing: false,
             }
         );
-        assert_eq!(tokens[1], Token::CharactersRange(37, 42));
-        assert_eq!(tok.slice(37, 42), "Salut");
+        assert_eq!(tokens[1], Token::Character('S'));
         assert_eq!(
-            tokens[2],
+            tokens[6],
             Token::EndTag {
                 name: "div".into(),
                 attributes: vec![],
                 self_closing: false,
             }
         );
-        assert_eq!(tokens[3], Token::EndOfFile);
+        assert_eq!(tokens[7], Token::EndOfFile);
     }
 
     #[test]
