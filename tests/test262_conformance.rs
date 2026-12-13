@@ -43,12 +43,14 @@ assert.throws = function(expectedErrorConstructor, func, message) {
 struct Frontmatter {
     is_negative: bool,
     skip: bool,
+    includes: Vec<String>,
 }
 
 fn parse_frontmatter(src: &str) -> Frontmatter {
     let mut fm = Frontmatter {
         is_negative: false,
         skip: false,
+        includes: Vec::new(),
     };
     let Some(start) = src.find("/*---") else {
         return fm;
@@ -62,6 +64,32 @@ fn parse_frontmatter(src: &str) -> Frontmatter {
     }
     if yaml.contains("module") || yaml.contains("async") || yaml.contains("raw") {
         fm.skip = true;
+    }
+    let mut in_includes = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("includes:") {
+            let rest = rest.trim();
+            if let Some(inline) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                for item in inline.split(',') {
+                    let name = item.trim().trim_matches('"').trim_matches('\'');
+                    if !name.is_empty() {
+                        fm.includes.push(name.to_string());
+                    }
+                }
+            } else {
+                in_includes = true;
+            }
+        } else if in_includes {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let name = item.trim().trim_matches('"').trim_matches('\'');
+                if !name.is_empty() {
+                    fm.includes.push(name.to_string());
+                }
+            } else if !trimmed.is_empty() {
+                in_includes = false;
+            }
+        }
     }
     fm
 }
@@ -102,16 +130,18 @@ fn run_test262_conformance_suite() {
     let mut passed = 0usize;
     let mut total = 0usize;
     let mut by_category: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut err_counts: BTreeMap<String, usize> = BTreeMap::new();
 
+    let harness_dir = Path::new(
+        "/Users/harpepluie/.gemini/antigravity/brain/0480702f-d7aa-41ff-8fbb-bc5d2e68b7e9/scratch/test262/harness",
+    );
+    let mut harness_cache = std::collections::HashMap::new();
     let prelude_prog = JsParser::parse(TEST262_PRELUDE).unwrap();
 
-    for (idx, file) in files.iter().enumerate() {
+    for file in &files {
         let Ok(src) = fs::read_to_string(file) else {
             continue;
         };
-        if idx % 500 == 0 {
-            eprintln!("... progress {idx}/{}", files.len());
-        }
         let fm = parse_frontmatter(&src);
         if fm.skip {
             continue;
@@ -135,11 +165,38 @@ fn run_test262_conformance_suite() {
         let ok = if rt.vm.execute(&prelude_prog, &mut noop).is_err() {
             false
         } else {
-            let res = rt.run_script(&src);
-            if fm.is_negative {
-                res.is_err()
+            let mut inc_ok = true;
+            for inc in &fm.includes {
+                let prog = harness_cache.entry(inc.clone()).or_insert_with(|| {
+                    fs::read_to_string(harness_dir.join(inc))
+                        .ok()
+                        .and_then(|s| JsParser::parse(&s).ok())
+                });
+                if let Some(p) = prog
+                    && rt.vm.execute(p, &mut noop).is_err()
+                {
+                    inc_ok = false;
+                    break;
+                }
+            }
+            if !inc_ok {
+                false
             } else {
-                res.is_ok()
+                let res = rt.run_script(&src);
+                match (&res, fm.is_negative) {
+                    (Ok(_), false) | (Err(_), true) => true,
+                    (Err(e), false) => {
+                        let key = e.chars().take(55).collect::<String>();
+                        *err_counts.entry(key).or_insert(0) += 1;
+                        false
+                    }
+                    (Ok(_), true) => {
+                        *err_counts
+                            .entry("expected error, got Ok".into())
+                            .or_insert(0) += 1;
+                        false
+                    }
+                }
             }
         };
 
@@ -147,6 +204,12 @@ fn run_test262_conformance_suite() {
             passed += 1;
             entry.0 += 1;
         }
+    }
+
+    let mut top_errs: Vec<_> = err_counts.into_iter().collect();
+    top_errs.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (msg, cnt) in top_errs.into_iter().take(15) {
+        eprintln!("  ERR ({cnt}x): {msg}");
     }
 
     for (cat, (p, t)) in &by_category {
