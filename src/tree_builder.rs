@@ -59,13 +59,14 @@ pub struct TreeBuilder {
 }
 
 impl TreeBuilder {
-    pub fn new() -> Self {
+    /// Crée un `TreeBuilder` avec une capacité initiale estimée pour l'arène DOM.
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            document: Document::new(),
+            document: Document::with_capacity(capacity),
             mode: InsertionMode::Initial,
             original_mode: InsertionMode::Initial,
-            open_elements: Vec::new(),
-            active_formatting: Vec::new(),
+            open_elements: Vec::with_capacity(32),
+            active_formatting: Vec::with_capacity(16),
             head_element: None,
             form_element: None,
             template_modes: Vec::new(),
@@ -79,6 +80,10 @@ impl TreeBuilder {
         }
     }
 
+    pub fn new() -> Self {
+        Self::with_capacity(16)
+    }
+
     /// Traite un token déjà émis (utile pour le mode streaming).
     pub fn feed_token(&mut self, token: Token, tokenizer: &mut Tokenizer) {
         self.process_token(token, tokenizer);
@@ -87,7 +92,8 @@ impl TreeBuilder {
     /// Parse un document HTML complet et retourne le `Document` résultant.
     pub fn parse(input: &str) -> (Document, Vec<ParseError>) {
         let mut tokenizer = Tokenizer::new(input);
-        let mut builder = Self::new();
+        let est_nodes = (input.len() / 24).clamp(16, 65_536);
+        let mut builder = Self::with_capacity(est_nodes);
 
         loop {
             tokenizer.allow_cdata = builder
@@ -790,7 +796,7 @@ impl TreeBuilder {
             return false;
         }
         if self.is_mathml_text_integration_point(adj) {
-            if matches!(token, Token::Character(_) | Token::Characters(_)) {
+            if matches!(token, Token::Character(_) | Token::CharactersRange(_, _)) {
                 return false;
             }
             if let Token::StartTag { name, .. } = token
@@ -808,7 +814,7 @@ impl TreeBuilder {
         if self.is_html_integration_point(adj)
             && matches!(
                 token,
-                Token::StartTag { .. } | Token::Character(_) | Token::Characters(_)
+                Token::StartTag { .. } | Token::Character(_) | Token::CharactersRange(_, _)
             )
         {
             return false;
@@ -825,11 +831,12 @@ impl TreeBuilder {
                 }
                 self.insert_text(c);
             }
-            Token::Characters(s) => {
+            Token::CharactersRange(start, end) => {
+                let s = tokenizer.slice(start, end);
                 if s.bytes().any(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b' ')) {
                     self.frameset_ok = false;
                 }
-                self.insert_text_str(&s);
+                self.insert_text_str(s);
             }
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
@@ -841,7 +848,7 @@ impl TreeBuilder {
                 || (name == "font"
                     && attributes
                         .iter()
-                        .any(|a| matches!(a.name.as_str(), "color" | "face" | "size"))) =>
+                        .any(|a| matches!(a.name.as_ref(), "color" | "face" | "size"))) =>
             {
                 while let Some(id) = self.current_node() {
                     if self.document.get(id).namespace() == Some(Namespace::Html)
@@ -931,7 +938,7 @@ impl TreeBuilder {
     }
 
     fn process_token_as_html(&mut self, token: Token, tokenizer: &mut Tokenizer) {
-        if let Token::Characters(ref s) = token
+        if let Token::CharactersRange(start, end) = token
             && !matches!(
                 self.mode,
                 InsertionMode::InBody
@@ -944,6 +951,7 @@ impl TreeBuilder {
                     | InsertionMode::InCell
             )
         {
+            let s = tokenizer.slice(start, end).to_string();
             for c in s.chars() {
                 self.process_token_as_html(Token::Character(c), tokenizer);
             }
@@ -1253,12 +1261,13 @@ impl TreeBuilder {
                 self.ignore_next_lf = false;
                 self.insert_text(c);
             }
-            Token::Characters(s) => {
+            Token::CharactersRange(start, end) => {
+                let s = tokenizer.slice(start, end);
                 let slice = if self.ignore_next_lf {
                     self.ignore_next_lf = false;
-                    s.strip_prefix('\n').unwrap_or(&s)
+                    s.strip_prefix('\n').unwrap_or(s)
                 } else {
-                    &s
+                    s
                 };
                 self.insert_text_str(slice);
             }
@@ -1292,12 +1301,13 @@ impl TreeBuilder {
                 self.frameset_ok = false;
                 self.insert_text(c);
             }
-            Token::Characters(s) => {
+            Token::CharactersRange(start, end) => {
+                let s = tokenizer.slice(start, end);
                 let slice = if self.ignore_next_lf {
                     self.ignore_next_lf = false;
-                    s.strip_prefix('\n').unwrap_or(&s)
+                    s.strip_prefix('\n').unwrap_or(s)
                 } else {
-                    &s
+                    s
                 };
                 if !slice.is_empty() {
                     self.reconstruct_active_formatting();
@@ -2145,8 +2155,9 @@ impl TreeBuilder {
             Token::Character(c) => {
                 self.pending_table_chars.push(c);
             }
-            Token::Characters(s) => {
-                self.pending_table_chars.push_str(&s);
+            Token::CharactersRange(start, end) => {
+                self.pending_table_chars
+                    .push_str(tokenizer.slice(start, end));
             }
             other => {
                 let pending = std::mem::take(&mut self.pending_table_chars);
@@ -2489,9 +2500,9 @@ impl TreeBuilder {
                 self.reconstruct_active_formatting();
                 self.insert_text(c);
             }
-            Token::Characters(s) => {
+            Token::CharactersRange(start, end) => {
                 self.reconstruct_active_formatting();
-                self.insert_text_str(&s);
+                self.insert_text_str(tokenizer.slice(start, end));
             }
             Token::Comment(text) => self.insert_comment(text, None),
             Token::Doctype { .. } => {}
@@ -2665,7 +2676,7 @@ impl TreeBuilder {
     fn handle_in_template(&mut self, token: Token, tokenizer: &mut Tokenizer) {
         match token {
             Token::Character(_)
-            | Token::Characters(_)
+            | Token::CharactersRange(_, _)
             | Token::Comment(_)
             | Token::Doctype { .. } => {
                 self.handle_in_body(token, tokenizer);
@@ -3323,7 +3334,7 @@ fn adjust_svg_tag_name(name: &str) -> String {
 
 fn adjust_svg_attributes(attrs: &mut [Attribute]) {
     for attr in attrs.iter_mut() {
-        let mapped = match attr.name.as_str() {
+        let mapped = match attr.name.as_ref() {
             "attributename" => Some("attributeName"),
             "attributetype" => Some("attributeType"),
             "basefrequency" => Some("baseFrequency"),
@@ -3385,7 +3396,7 @@ fn adjust_svg_attributes(attrs: &mut [Attribute]) {
             _ => None,
         };
         if let Some(new_name) = mapped {
-            attr.name = new_name.to_string();
+            attr.name = std::borrow::Cow::Borrowed(new_name);
         }
     }
 }
@@ -3393,7 +3404,7 @@ fn adjust_svg_attributes(attrs: &mut [Attribute]) {
 fn adjust_mathml_attributes(attrs: &mut [Attribute]) {
     for attr in attrs.iter_mut() {
         if attr.name == "definitionurl" {
-            attr.name = "definitionURL".into();
+            attr.name = std::borrow::Cow::Borrowed("definitionURL");
         }
     }
 }
