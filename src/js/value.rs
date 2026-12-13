@@ -32,6 +32,7 @@ pub enum OpCode {
     Mul,
     Div,
     Mod,
+    ToNum,
     Neg,
     Not,
     Typeof,
@@ -209,6 +210,7 @@ pub enum HeapObject {
     Closure {
         proto: Rc<FunctionProto>,
         env: GcRef,
+        props: HashMap<String, JsValue>,
     },
     Promise {
         state: PromiseState,
@@ -327,8 +329,13 @@ impl GcHeap {
                             worklist.push(*p);
                         }
                     }
-                    HeapObject::Closure { env, .. } => {
+                    HeapObject::Closure { env, props, .. } => {
                         worklist.push(*env);
+                        for v in props.values() {
+                            if let JsValue::Object(child) = v {
+                                worklist.push(*child);
+                            }
+                        }
                     }
                     HeapObject::Promise {
                         state,
