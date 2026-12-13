@@ -17,7 +17,7 @@ pub enum QuirksMode {
 /// Attribut HTML (`nom="valeur"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute {
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub value: String,
 }
 
@@ -103,6 +103,11 @@ impl Default for Document {
 impl Document {
     /// Crée un nouveau `Document` vide avec son nœud racine (`NodeId(0)`).
     pub fn new() -> Self {
+        Self::with_capacity(16)
+    }
+
+    /// Crée un nouveau `Document` en pré-allouant la capacité estimée de l'arène.
+    pub fn with_capacity(capacity: usize) -> Self {
         let root = NodeId(0);
         let root_node = Node {
             id: root,
@@ -110,8 +115,10 @@ impl Document {
             children: Vec::new(),
             data: NodeData::Document,
         };
+        let mut nodes = Vec::with_capacity(capacity.max(1));
+        nodes.push(root_node);
         Self {
-            nodes: vec![root_node],
+            nodes,
             root,
             quirks_mode: QuirksMode::NoQuirks,
         }
@@ -411,6 +418,72 @@ pub fn intern_tag_name(name: &str) -> Cow<'static, str> {
         "ul" => Some("ul"),
         "video" => Some("video"),
         "wbr" => Some("wbr"),
+        _ => None,
+    };
+    match static_name {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(name.to_string()),
+    }
+}
+
+/// Interne les noms d'attributs HTML/SVG courants en `&'static str`.
+#[inline]
+pub fn intern_attr_name(name: &str) -> Cow<'static, str> {
+    let static_name: Option<&'static str> = match name {
+        "action" => Some("action"),
+        "alt" => Some("alt"),
+        "aria-hidden" => Some("aria-hidden"),
+        "aria-label" => Some("aria-label"),
+        "async" => Some("async"),
+        "autocomplete" => Some("autocomplete"),
+        "charset" => Some("charset"),
+        "checked" => Some("checked"),
+        "class" => Some("class"),
+        "cols" => Some("cols"),
+        "colspan" => Some("colspan"),
+        "content" => Some("content"),
+        "cx" => Some("cx"),
+        "cy" => Some("cy"),
+        "d" => Some("d"),
+        "data-id" => Some("data-id"),
+        "defer" => Some("defer"),
+        "disabled" => Some("disabled"),
+        "enctype" => Some("enctype"),
+        "fill" => Some("fill"),
+        "for" => Some("for"),
+        "height" => Some("height"),
+        "hidden" => Some("hidden"),
+        "href" => Some("href"),
+        "http-equiv" => Some("http-equiv"),
+        "id" => Some("id"),
+        "lang" => Some("lang"),
+        "max" => Some("max"),
+        "maxlength" => Some("maxlength"),
+        "method" => Some("method"),
+        "min" => Some("min"),
+        "name" => Some("name"),
+        "placeholder" => Some("placeholder"),
+        "r" => Some("r"),
+        "readonly" => Some("readonly"),
+        "rel" => Some("rel"),
+        "required" => Some("required"),
+        "role" => Some("role"),
+        "rows" => Some("rows"),
+        "rowspan" => Some("rowspan"),
+        "selected" => Some("selected"),
+        "src" => Some("src"),
+        "stroke" => Some("stroke"),
+        "style" => Some("style"),
+        "tabindex" => Some("tabindex"),
+        "target" => Some("target"),
+        "title" => Some("title"),
+        "type" => Some("type"),
+        "value" => Some("value"),
+        "viewBox" => Some("viewBox"),
+        "width" => Some("width"),
+        "x" => Some("x"),
+        "xmlns" => Some("xmlns"),
+        "y" => Some("y"),
         _ => None,
     };
     match static_name {
