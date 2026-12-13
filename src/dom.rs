@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 
 /// Identifiant léger d'un nœud dans l'arène DOM.
@@ -39,7 +40,7 @@ pub enum NodeData {
         system_id: String,
     },
     Element {
-        tag_name: String,
+        tag_name: Cow<'static, str>,
         namespace: Namespace,
         attributes: Vec<Attribute>,
     },
@@ -60,7 +61,7 @@ impl Node {
     /// Retourne le nom de balise si le nœud est un élément.
     pub fn tag_name(&self) -> Option<&str> {
         match &self.data {
-            NodeData::Element { tag_name, .. } => Some(tag_name.as_str()),
+            NodeData::Element { tag_name, .. } => Some(tag_name.as_ref()),
             _ => None,
         }
     }
@@ -129,23 +130,19 @@ impl Document {
     }
 
     /// Crée un nœud `Element` dans l'espace de noms HTML.
-    pub fn create_element(
-        &mut self,
-        tag_name: impl Into<String>,
-        attributes: Vec<Attribute>,
-    ) -> NodeId {
+    pub fn create_element(&mut self, tag_name: &str, attributes: Vec<Attribute>) -> NodeId {
         self.create_element_ns(tag_name, Namespace::Html, attributes)
     }
 
     /// Crée un nœud `Element` dans un espace de noms donné (`Html`, `Svg`, `MathMl`).
     pub fn create_element_ns(
         &mut self,
-        tag_name: impl Into<String>,
+        tag_name: &str,
         namespace: Namespace,
         attributes: Vec<Attribute>,
     ) -> NodeId {
         self.create_node(NodeData::Element {
-            tag_name: tag_name.into(),
+            tag_name: intern_tag_name(tag_name),
             namespace,
             attributes,
         })
@@ -286,6 +283,118 @@ impl Document {
                 let _ = writeln!(out, "{indent}<!-- {comment} -->");
             }
         }
+    }
+}
+
+/// Interne les balises HTML/SVG courantes en `&'static str` pour éviter toute allocation sur le tas.
+#[inline]
+pub fn intern_tag_name(name: &str) -> Cow<'static, str> {
+    let static_name: Option<&'static str> = match name {
+        "a" => Some("a"),
+        "abbr" => Some("abbr"),
+        "address" => Some("address"),
+        "area" => Some("area"),
+        "article" => Some("article"),
+        "aside" => Some("aside"),
+        "audio" => Some("audio"),
+        "b" => Some("b"),
+        "base" => Some("base"),
+        "blockquote" => Some("blockquote"),
+        "body" => Some("body"),
+        "br" => Some("br"),
+        "button" => Some("button"),
+        "canvas" => Some("canvas"),
+        "caption" => Some("caption"),
+        "circle" => Some("circle"),
+        "code" => Some("code"),
+        "col" => Some("col"),
+        "colgroup" => Some("colgroup"),
+        "dd" => Some("dd"),
+        "del" => Some("del"),
+        "details" => Some("details"),
+        "dialog" => Some("dialog"),
+        "div" => Some("div"),
+        "dl" => Some("dl"),
+        "dt" => Some("dt"),
+        "em" => Some("em"),
+        "embed" => Some("embed"),
+        "fieldset" => Some("fieldset"),
+        "figcaption" => Some("figcaption"),
+        "figure" => Some("figure"),
+        "footer" => Some("footer"),
+        "foreignObject" => Some("foreignObject"),
+        "form" => Some("form"),
+        "g" => Some("g"),
+        "h1" => Some("h1"),
+        "h2" => Some("h2"),
+        "h3" => Some("h3"),
+        "h4" => Some("h4"),
+        "h5" => Some("h5"),
+        "h6" => Some("h6"),
+        "head" => Some("head"),
+        "header" => Some("header"),
+        "hr" => Some("hr"),
+        "html" => Some("html"),
+        "i" => Some("i"),
+        "iframe" => Some("iframe"),
+        "img" => Some("img"),
+        "input" => Some("input"),
+        "ins" => Some("ins"),
+        "label" => Some("label"),
+        "legend" => Some("legend"),
+        "li" => Some("li"),
+        "link" => Some("link"),
+        "main" => Some("main"),
+        "math" => Some("math"),
+        "menu" => Some("menu"),
+        "meta" => Some("meta"),
+        "nav" => Some("nav"),
+        "noscript" => Some("noscript"),
+        "object" => Some("object"),
+        "ol" => Some("ol"),
+        "optgroup" => Some("optgroup"),
+        "option" => Some("option"),
+        "p" => Some("p"),
+        "path" => Some("path"),
+        "picture" => Some("picture"),
+        "pre" => Some("pre"),
+        "rect" => Some("rect"),
+        "ruby" => Some("ruby"),
+        "s" => Some("s"),
+        "script" => Some("script"),
+        "search" => Some("search"),
+        "section" => Some("section"),
+        "select" => Some("select"),
+        "small" => Some("small"),
+        "source" => Some("source"),
+        "span" => Some("span"),
+        "strong" => Some("strong"),
+        "style" => Some("style"),
+        "sub" => Some("sub"),
+        "summary" => Some("summary"),
+        "sup" => Some("sup"),
+        "svg" => Some("svg"),
+        "table" => Some("table"),
+        "tbody" => Some("tbody"),
+        "td" => Some("td"),
+        "template" => Some("template"),
+        "textarea" => Some("textarea"),
+        "tfoot" => Some("tfoot"),
+        "th" => Some("th"),
+        "thead" => Some("thead"),
+        "time" => Some("time"),
+        "title" => Some("title"),
+        "tr" => Some("tr"),
+        "track" => Some("track"),
+        "u" => Some("u"),
+        "ul" => Some("ul"),
+        "video" => Some("video"),
+        "wbr" => Some("wbr"),
+        _ => None,
+    };
+    match static_name {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(name.to_string()),
     }
 }
 
