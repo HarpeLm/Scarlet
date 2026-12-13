@@ -37,6 +37,7 @@ fn resolve_dim(dim: Dimension, ref_len: f64) -> Option<f64> {
         Dimension::Auto => None,
         Dimension::Px(px) => Some(px),
         Dimension::Percent(p) => Some(ref_len * (p / 100.0)),
+        Dimension::Calc { px, percent } => Some(ref_len * (percent / 100.0) + px),
     }
 }
 
