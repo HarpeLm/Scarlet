@@ -833,6 +833,7 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<JsValue, String> {
         self.steps_executed = 0;
+        self.try_handlers.clear();
         let proto = Rc::new(Compiler::compile_program(program));
         self.frames.push(CallFrame {
             proto,
@@ -1273,7 +1274,11 @@ impl Vm {
             })();
 
             if let Err(err_msg) = step_res {
-                if let Some((handler_frame, target_ip)) = self.try_handlers.pop() {
+                if let Some(&(handler_frame, _)) = self.try_handlers.last()
+                    && handler_frame >= stop_depth
+                    && handler_frame < self.frames.len()
+                {
+                    let (handler_frame, target_ip) = self.try_handlers.pop().unwrap();
                     while self.frames.len() - 1 > handler_frame {
                         let f = self.frames.pop().unwrap();
                         self.stack.truncate(f.base_stack);
@@ -1452,6 +1457,9 @@ impl Vm {
                 let obj = self.heap.get(r).cloned();
                 match obj {
                     Some(HeapObject::Closure { proto, env, .. }) => {
+                        if self.frames.len() >= 256 {
+                            return Err("Maximum call stack size exceeded".to_string());
+                        }
                         let mut vars = HashMap::new();
                         for (i, param) in proto.params.iter().enumerate() {
                             vars.insert(
