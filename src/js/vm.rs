@@ -91,8 +91,16 @@ impl Compiler {
 
     fn compile_program(program: &Program) -> FunctionProto {
         let mut c = Self::new();
+        for stmt in &program.body {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                c.compile_stmt(stmt);
+            }
+        }
         let len = program.body.len();
         for (idx, stmt) in program.body.iter().enumerate() {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                continue;
+            }
             let is_last_expr = idx + 1 == len && matches!(stmt, Stmt::Expr(_));
             if is_last_expr {
                 if let Stmt::Expr(e) = stmt {
@@ -120,7 +128,14 @@ impl Compiler {
     fn compile_function(name: Option<String>, params: Vec<String>, body: &[Stmt]) -> FunctionProto {
         let mut c = Self::new();
         for stmt in body {
-            c.compile_stmt(stmt);
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                c.compile_stmt(stmt);
+            }
+        }
+        for stmt in body {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                c.compile_stmt(stmt);
+            }
         }
         c.chunk.emit(OpCode::LoadUndefined);
         c.chunk.emit(OpCode::Return);
@@ -396,6 +411,9 @@ impl Compiler {
             Expr::Unary { op, expr } => {
                 self.compile_expr(expr);
                 match op {
+                    UnaryOp::Plus => {
+                        self.chunk.emit(OpCode::ToNum);
+                    }
                     UnaryOp::Neg => {
                         self.chunk.emit(OpCode::Neg);
                     }
@@ -552,6 +570,10 @@ enum NativeTarget {
     MathFn(&'static str),
     PromiseResolve,
     QueueMicrotask,
+    GlobalFn(&'static str),
+    ObjectFn(&'static str),
+    ArrayStaticFn(&'static str),
+    NumberFn(&'static str),
     ArrayMethod(GcRef, String),
     StringMethod(String, String),
     PromiseThen(GcRef),
@@ -618,13 +640,92 @@ impl Vm {
         self.define_global("console", JsValue::Object(console_ref));
 
         let mut math_map = HashMap::new();
-        for name in ["floor", "ceil", "round", "abs", "max", "min", "sqrt"] {
+        for name in [
+            "floor", "ceil", "round", "abs", "max", "min", "sqrt", "pow", "trunc", "sign",
+        ] {
             let f = self.alloc_native(NativeTarget::MathFn(name));
             math_map.insert(name.to_string(), f);
         }
         math_map.insert("PI".to_string(), JsValue::Number(std::f64::consts::PI));
+        math_map.insert("E".to_string(), JsValue::Number(std::f64::consts::E));
+        math_map.insert("LN2".to_string(), JsValue::Number(std::f64::consts::LN_2));
+        math_map.insert("LN10".to_string(), JsValue::Number(std::f64::consts::LN_10));
+        math_map.insert(
+            "SQRT2".to_string(),
+            JsValue::Number(std::f64::consts::SQRT_2),
+        );
         let math_ref = self.heap.alloc(HeapObject::Object(math_map));
         self.define_global("Math", JsValue::Object(math_ref));
+
+        self.define_global("NaN", JsValue::Number(f64::NAN));
+        self.define_global("Infinity", JsValue::Number(f64::INFINITY));
+        for gname in [
+            "isNaN",
+            "isFinite",
+            "parseInt",
+            "parseFloat",
+            "String",
+            "Boolean",
+            "Error",
+            "TypeError",
+            "ReferenceError",
+            "RangeError",
+            "SyntaxError",
+            "eval",
+        ] {
+            let f = self.alloc_native(NativeTarget::GlobalFn(gname));
+            self.define_global(gname, f);
+        }
+
+        let mut obj_map = HashMap::new();
+        for oname in [
+            "keys",
+            "values",
+            "entries",
+            "assign",
+            "defineProperty",
+            "getOwnPropertyDescriptor",
+        ] {
+            let f = self.alloc_native(NativeTarget::ObjectFn(oname));
+            obj_map.insert(oname.to_string(), f);
+        }
+        let obj_call = self.alloc_native(NativeTarget::ObjectFn("__call"));
+        obj_map.insert("__call".to_string(), obj_call);
+        let obj_ref = self.heap.alloc(HeapObject::Object(obj_map));
+        self.define_global("Object", JsValue::Object(obj_ref));
+
+        let mut arr_map = HashMap::new();
+        for aname in ["isArray", "from"] {
+            let f = self.alloc_native(NativeTarget::ArrayStaticFn(aname));
+            arr_map.insert(aname.to_string(), f);
+        }
+        let arr_call = self.alloc_native(NativeTarget::ArrayStaticFn("__call"));
+        arr_map.insert("__call".to_string(), arr_call);
+        let arr_ref = self.heap.alloc(HeapObject::Object(arr_map));
+        self.define_global("Array", JsValue::Object(arr_ref));
+
+        let mut num_map = HashMap::new();
+        for nname in ["isNaN", "isFinite"] {
+            let f = self.alloc_native(NativeTarget::NumberFn(nname));
+            num_map.insert(nname.to_string(), f);
+        }
+        let num_call = self.alloc_native(NativeTarget::NumberFn("__call"));
+        num_map.insert("__call".to_string(), num_call);
+        num_map.insert("NaN".to_string(), JsValue::Number(f64::NAN));
+        num_map.insert(
+            "POSITIVE_INFINITY".to_string(),
+            JsValue::Number(f64::INFINITY),
+        );
+        num_map.insert(
+            "NEGATIVE_INFINITY".to_string(),
+            JsValue::Number(f64::NEG_INFINITY),
+        );
+        num_map.insert(
+            "MAX_SAFE_INTEGER".to_string(),
+            JsValue::Number(9_007_199_254_740_991.0),
+        );
+        let num_ref = self.heap.alloc(HeapObject::Object(num_map));
+        self.define_global("Number", JsValue::Object(num_ref));
 
         let promise_resolve = self.alloc_native(NativeTarget::PromiseResolve);
         let mut promise_map = HashMap::new();
@@ -839,6 +940,11 @@ impl Vm {
                     self.stack.push(JsValue::Number(a % b));
                     Ok(())
                 }
+                OpCode::ToNum => {
+                    let a = self.stack.pop().unwrap_or(JsValue::Undefined).to_number();
+                    self.stack.push(JsValue::Number(a));
+                    Ok(())
+                }
                 OpCode::Neg => {
                     let a = self.stack.pop().unwrap_or(JsValue::Undefined).to_number();
                     self.stack.push(JsValue::Number(-a));
@@ -966,7 +1072,11 @@ impl Vm {
                         return Err("constante closure invalide".into());
                     };
                     let env = self.frames[frame_idx].env;
-                    let r = self.heap.alloc(HeapObject::Closure { proto, env });
+                    let r = self.heap.alloc(HeapObject::Closure {
+                        proto,
+                        env,
+                        props: HashMap::new(),
+                    });
                     self.stack.push(JsValue::Object(r));
                     Ok(())
                 }
@@ -1078,7 +1188,7 @@ impl Vm {
                 _ => Ok(JsValue::Undefined),
             },
             JsValue::Object(r) => match self.heap.get(r).cloned() {
-                Some(HeapObject::Object(map)) => {
+                Some(HeapObject::Object(map)) | Some(HeapObject::Closure { props: map, .. }) => {
                     Ok(map.get(&key).cloned().unwrap_or(JsValue::Undefined))
                 }
                 Some(HeapObject::Array(items)) => {
@@ -1088,7 +1198,20 @@ impl Vm {
                     if let Ok(idx) = key.parse::<usize>() {
                         return Ok(items.get(idx).cloned().unwrap_or(JsValue::Undefined));
                     }
-                    if matches!(key.as_str(), "push" | "pop" | "join" | "map" | "filter") {
+                    if matches!(
+                        key.as_str(),
+                        "push"
+                            | "pop"
+                            | "join"
+                            | "map"
+                            | "filter"
+                            | "slice"
+                            | "concat"
+                            | "indexOf"
+                            | "includes"
+                            | "forEach"
+                            | "reverse"
+                    ) {
                         return Ok(self.alloc_native(NativeTarget::ArrayMethod(r, key)));
                     }
                     Ok(JsValue::Undefined)
@@ -1117,7 +1240,8 @@ impl Vm {
             JsValue::DomNode(node_id) => host.set_dom_property(node_id, &key, val, self),
             JsValue::Object(r) => {
                 match self.heap.get_mut(r) {
-                    Some(HeapObject::Object(map)) => {
+                    Some(HeapObject::Object(map))
+                    | Some(HeapObject::Closure { props: map, .. }) => {
                         map.insert(key, val);
                     }
                     Some(HeapObject::Array(items)) => {
@@ -1147,27 +1271,37 @@ impl Vm {
     ) -> Result<(), String> {
         match callee {
             JsValue::Object(r) => {
-                let Some(HeapObject::Closure { proto, env }) = self.heap.get(r).cloned() else {
-                    return Err("la valeur n'est pas appelable".to_string());
-                };
-                let mut vars = HashMap::new();
-                for (i, param) in proto.params.iter().enumerate() {
-                    vars.insert(
-                        param.clone(),
-                        args.get(i).cloned().unwrap_or(JsValue::Undefined),
-                    );
+                let obj = self.heap.get(r).cloned();
+                match obj {
+                    Some(HeapObject::Closure { proto, env, .. }) => {
+                        let mut vars = HashMap::new();
+                        for (i, param) in proto.params.iter().enumerate() {
+                            vars.insert(
+                                param.clone(),
+                                args.get(i).cloned().unwrap_or(JsValue::Undefined),
+                            );
+                        }
+                        let call_env = self.heap.alloc(HeapObject::Env {
+                            vars,
+                            parent: Some(env),
+                        });
+                        self.frames.push(CallFrame {
+                            proto,
+                            ip: 0,
+                            env: call_env,
+                            base_stack: self.stack.len(),
+                        });
+                        Ok(())
+                    }
+                    Some(HeapObject::Object(map)) => {
+                        if let Some(call_fn) = map.get("__call").cloned() {
+                            self.invoke(call_fn, args, host)
+                        } else {
+                            Err("la valeur n'est pas appelable".to_string())
+                        }
+                    }
+                    _ => Err("la valeur n'est pas appelable".to_string()),
                 }
-                let call_env = self.heap.alloc(HeapObject::Env {
-                    vars,
-                    parent: Some(env),
-                });
-                self.frames.push(CallFrame {
-                    proto,
-                    ip: 0,
-                    env: call_env,
-                    base_stack: self.stack.len(),
-                });
-                Ok(())
             }
             JsValue::NativeFn(NativeFnId(id)) => {
                 let target = self.natives[id].clone();
@@ -1211,10 +1345,175 @@ impl Vm {
                         .iter()
                         .map(JsValue::to_number)
                         .fold(f64::INFINITY, f64::min),
+                    "pow" => {
+                        let exp = args.get(1).map_or(f64::NAN, JsValue::to_number);
+                        first.powf(exp)
+                    }
+                    "trunc" => first.trunc(),
+                    "sign" => {
+                        if first.is_nan() || first == 0.0 {
+                            first
+                        } else if first > 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
                     _ => f64::NAN,
                 };
                 Ok(JsValue::Number(val))
             }
+            NativeTarget::GlobalFn(name) => match name {
+                "isNaN" => Ok(JsValue::Bool(
+                    args.first().is_none_or(|v| v.to_number().is_nan()),
+                )),
+                "isFinite" => Ok(JsValue::Bool(
+                    args.first().is_some_and(|v| v.to_number().is_finite()),
+                )),
+                "parseInt" => {
+                    let s = args.first().map_or(String::new(), JsValue::to_js_string);
+                    let val = s.trim().parse::<i64>().map_or(f64::NAN, |n| n as f64);
+                    Ok(JsValue::Number(val))
+                }
+                "parseFloat" => {
+                    let s = args.first().map_or(String::new(), JsValue::to_js_string);
+                    Ok(JsValue::Number(s.trim().parse::<f64>().unwrap_or(f64::NAN)))
+                }
+                "String" => Ok(JsValue::String(
+                    args.first().map_or_else(String::new, JsValue::to_js_string),
+                )),
+                "Boolean" => Ok(JsValue::Bool(args.first().is_some_and(JsValue::is_truthy))),
+                "Error" | "TypeError" | "ReferenceError" | "RangeError" | "SyntaxError" => {
+                    let msg = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let mut map = HashMap::new();
+                    map.insert("name".to_string(), JsValue::String(name.to_string()));
+                    map.insert("message".to_string(), JsValue::String(msg));
+                    Ok(JsValue::Object(self.heap.alloc(HeapObject::Object(map))))
+                }
+                "eval" => {
+                    let Some(JsValue::String(code)) = args.first() else {
+                        return Ok(args.into_iter().next().unwrap_or(JsValue::Undefined));
+                    };
+                    let prog = crate::js::parser::JsParser::parse(code)?;
+                    self.execute(&prog, host)
+                }
+                _ => Ok(JsValue::Undefined),
+            },
+            NativeTarget::ObjectFn(name) => match name {
+                "keys" | "values" | "entries" => {
+                    let mut out = Vec::new();
+                    if let Some(JsValue::Object(r)) = args.first()
+                        && let Some(HeapObject::Object(map)) = self.heap.get(*r).cloned()
+                    {
+                        for (k, v) in map {
+                            match name {
+                                "keys" => out.push(JsValue::String(k.clone())),
+                                "values" => out.push(v.clone()),
+                                _ => {
+                                    let pair = self.heap.alloc(HeapObject::Array(vec![
+                                        JsValue::String(k.clone()),
+                                        v.clone(),
+                                    ]));
+                                    out.push(JsValue::Object(pair));
+                                }
+                            }
+                        }
+                    }
+                    Ok(JsValue::Object(self.heap.alloc(HeapObject::Array(out))))
+                }
+                "assign" => {
+                    let target = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    if let JsValue::Object(dst_ref) = target {
+                        for src in args.iter().skip(1) {
+                            if let JsValue::Object(src_ref) = src
+                                && let Some(HeapObject::Object(src_map)) =
+                                    self.heap.get(*src_ref).cloned()
+                                && let Some(HeapObject::Object(dst_map)) =
+                                    self.heap.get_mut(dst_ref)
+                            {
+                                dst_map.extend(src_map);
+                            }
+                        }
+                    }
+                    Ok(target)
+                }
+                "defineProperty" => {
+                    if let (
+                        Some(JsValue::Object(obj_ref)),
+                        Some(prop),
+                        Some(JsValue::Object(desc_ref)),
+                    ) = (args.first(), args.get(1), args.get(2))
+                    {
+                        let key = prop.to_js_string();
+                        if let Some(HeapObject::Object(desc)) = self.heap.get(*desc_ref).cloned()
+                            && let Some(val) = desc.get("value").cloned()
+                            && let Some(HeapObject::Object(map)) = self.heap.get_mut(*obj_ref)
+                        {
+                            map.insert(key, val);
+                        }
+                    }
+                    Ok(args.into_iter().next().unwrap_or(JsValue::Undefined))
+                }
+                "__call" => {
+                    if let Some(v) = args.into_iter().next()
+                        && !v.is_nullish()
+                    {
+                        return Ok(v);
+                    }
+                    Ok(JsValue::Object(
+                        self.heap.alloc(HeapObject::Object(HashMap::new())),
+                    ))
+                }
+                _ => Ok(JsValue::Undefined),
+            },
+            NativeTarget::ArrayStaticFn(name) => match name {
+                "__call" => {
+                    let items = if args.len() == 1
+                        && let Some(JsValue::Number(n)) = args.first()
+                        && *n >= 0.0
+                        && n.fract() == 0.0
+                        && *n <= 65_536.0
+                    {
+                        vec![JsValue::Undefined; *n as usize]
+                    } else {
+                        args
+                    };
+                    Ok(JsValue::Object(self.heap.alloc(HeapObject::Array(items))))
+                }
+                "isArray" => {
+                    let is_arr = matches!(
+                        args.first(),
+                        Some(JsValue::Object(r)) if matches!(self.heap.get(*r), Some(HeapObject::Array(_)))
+                    );
+                    Ok(JsValue::Bool(is_arr))
+                }
+                "from" => {
+                    let items = match args.first() {
+                        Some(JsValue::Object(r)) => match self.heap.get(*r) {
+                            Some(HeapObject::Array(v)) => v.clone(),
+                            _ => Vec::new(),
+                        },
+                        Some(JsValue::String(s)) => {
+                            s.chars().map(|c| JsValue::String(c.to_string())).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    Ok(JsValue::Object(self.heap.alloc(HeapObject::Array(items))))
+                }
+                _ => Ok(JsValue::Undefined),
+            },
+            NativeTarget::NumberFn(name) => match name {
+                "__call" => Ok(JsValue::Number(
+                    args.first().map_or(0.0, JsValue::to_number),
+                )),
+                "isNaN" => Ok(JsValue::Bool(
+                    matches!(args.first(), Some(JsValue::Number(n)) if n.is_nan()),
+                )),
+                "isFinite" => Ok(JsValue::Bool(
+                    matches!(args.first(), Some(JsValue::Number(n)) if n.is_finite()),
+                )),
+                _ => Ok(JsValue::Undefined),
+            },
             NativeTarget::PromiseResolve => {
                 let val = args.into_iter().next().unwrap_or(JsValue::Undefined);
                 let p = self.heap.alloc(HeapObject::Promise {
@@ -1316,6 +1615,77 @@ impl Vm {
                     }
                     let new_arr = self.heap.alloc(HeapObject::Array(filtered));
                     Ok(JsValue::Object(new_arr))
+                }
+                "slice" => {
+                    let items = match self.heap.get(r) {
+                        Some(HeapObject::Array(v)) => v.clone(),
+                        _ => Vec::new(),
+                    };
+                    let len = items.len() as isize;
+                    let norm = |idx: isize| -> usize {
+                        if idx < 0 {
+                            (len + idx).max(0) as usize
+                        } else {
+                            idx.min(len) as usize
+                        }
+                    };
+                    let start = norm(args.first().map_or(0, |v| v.to_number() as isize));
+                    let end = norm(args.get(1).map_or(len, |v| v.to_number() as isize));
+                    let sliced = if start < end {
+                        items[start..end].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(JsValue::Object(self.heap.alloc(HeapObject::Array(sliced))))
+                }
+                "concat" => {
+                    let mut out = match self.heap.get(r) {
+                        Some(HeapObject::Array(v)) => v.clone(),
+                        _ => Vec::new(),
+                    };
+                    for a in args {
+                        if let JsValue::Object(ar) = a
+                            && let Some(HeapObject::Array(more)) = self.heap.get(ar)
+                        {
+                            out.extend(more.iter().cloned());
+                        } else {
+                            out.push(a);
+                        }
+                    }
+                    Ok(JsValue::Object(self.heap.alloc(HeapObject::Array(out))))
+                }
+                "indexOf" | "includes" => {
+                    let target = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let pos = match self.heap.get(r) {
+                        Some(HeapObject::Array(v)) => v.iter().position(|x| strict_eq(x, &target)),
+                        _ => None,
+                    };
+                    if method == "includes" {
+                        Ok(JsValue::Bool(pos.is_some()))
+                    } else {
+                        Ok(JsValue::Number(pos.map_or(-1.0, |i| i as f64)))
+                    }
+                }
+                "forEach" => {
+                    let cb = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                    let items = match self.heap.get(r) {
+                        Some(HeapObject::Array(v)) => v.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (idx, item) in items.into_iter().enumerate() {
+                        let _ = self.call_value(
+                            cb.clone(),
+                            vec![item, JsValue::Number(idx as f64)],
+                            host,
+                        )?;
+                    }
+                    Ok(JsValue::Undefined)
+                }
+                "reverse" => {
+                    if let Some(HeapObject::Array(items)) = self.heap.get_mut(r) {
+                        items.reverse();
+                    }
+                    Ok(JsValue::Object(r))
                 }
                 _ => Ok(JsValue::Undefined),
             },
