@@ -7,6 +7,7 @@ pub struct Program {
 /// Opérateur unaire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    Plus,
     Neg,
     Not,
     Typeof,
