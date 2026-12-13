@@ -13,11 +13,12 @@ pub use parser::{
 };
 pub use selector::{
     AttrOperator, Combinator, ComplexSelector, CompoundSelector, NthPattern, PseudoClass,
-    SelectorList, SelectorParseError, SimpleSelector, Specificity, parse_selector_list,
-    parse_selector_str,
+    PseudoElement, SelectorList, SelectorParseError, SimpleSelector, Specificity,
+    parse_selector_list, parse_selector_str,
 };
 pub use style::{
-    AlignItems, BorderEdges, BorderSide, BorderStyle, ComputedStyle, Dimension, Display, EdgeSizes,
-    FlexDirection, FlexWrap, FontStyle, FontWeight, JustifyContent, Position, TextAlign,
+    AlignItems, BorderEdges, BorderSide, BorderStyle, BoxSizing, ComputedStyle, Dimension, Display,
+    EdgeSizes, FlexDirection, FlexWrap, FontStyle, FontWeight, GridTrack, JustifyContent, Overflow,
+    Position, TextAlign, TextDecoration, Visibility,
 };
 pub use tokenizer::{CssToken, CssTokenizer};
