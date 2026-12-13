@@ -61,22 +61,38 @@ impl NthPattern {
     }
 }
 
+/// État d'interaction dynamique du DOM (`:hover`, `:focus`, `:active`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InteractionState {
+    pub hovered: Option<NodeId>,
+    pub focused: Option<NodeId>,
+    pub active: Option<NodeId>,
+}
+
 /// Pseudo-classe CSS3 / Selectors Level 4.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PseudoClass {
     FirstChild,
     LastChild,
     OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
     Empty,
     Root,
     NthChild(NthPattern),
     NthLastChild(NthPattern),
+    NthOfType(NthPattern),
+    NthLastOfType(NthPattern),
     Not(SelectorList),
     Is(SelectorList),
     Where(SelectorList),
     Hover,
     Focus,
     Active,
+    Checked,
+    Disabled,
+    Enabled,
     Link,
     Visited,
 }
@@ -153,6 +169,15 @@ impl CompoundSelector {
     }
 
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
+        self.matches_with_state(doc, node, &InteractionState::default())
+    }
+
+    pub fn matches_with_state(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        state: &InteractionState,
+    ) -> bool {
         let n = doc.get(node);
         let NodeData::Element {
             tag_name,
@@ -193,7 +218,7 @@ impl CompoundSelector {
                     }
                 }
             }
-            SimpleSelector::PseudoClass(pc) => match_pseudo_class(doc, node, pc),
+            SimpleSelector::PseudoClass(pc) => match_pseudo_class(doc, node, pc, state),
         })
     }
 }
@@ -216,7 +241,12 @@ impl ComplexSelector {
         if self.pseudo_element.is_some() || self.compounds.is_empty() {
             return false;
         }
-        self.matches_at(doc, node, self.compounds.len() - 1)
+        self.matches_at(
+            doc,
+            node,
+            self.compounds.len() - 1,
+            &InteractionState::default(),
+        )
     }
 
     pub fn matches_for_pseudo(
@@ -225,14 +255,30 @@ impl ComplexSelector {
         node: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> bool {
+        self.matches_for_pseudo_with_state(doc, node, pseudo, &InteractionState::default())
+    }
+
+    pub fn matches_for_pseudo_with_state(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        state: &InteractionState,
+    ) -> bool {
         if self.pseudo_element != pseudo || self.compounds.is_empty() {
             return false;
         }
-        self.matches_at(doc, node, self.compounds.len() - 1)
+        self.matches_at(doc, node, self.compounds.len() - 1, state)
     }
 
-    fn matches_at(&self, doc: &Document, node: NodeId, idx: usize) -> bool {
-        if !self.compounds[idx].matches(doc, node) {
+    fn matches_at(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        idx: usize,
+        state: &InteractionState,
+    ) -> bool {
+        if !self.compounds[idx].matches_with_state(doc, node, state) {
             return false;
         }
         if idx == 0 {
@@ -244,12 +290,12 @@ impl ComplexSelector {
                 let Some(parent) = parent_element(doc, node) else {
                     return false;
                 };
-                self.matches_at(doc, parent, idx - 1)
+                self.matches_at(doc, parent, idx - 1, state)
             }
             Combinator::Descendant => {
                 let mut curr = parent_element(doc, node);
                 while let Some(anc) = curr {
-                    if self.matches_at(doc, anc, idx - 1) {
+                    if self.matches_at(doc, anc, idx - 1, state) {
                         return true;
                     }
                     curr = parent_element(doc, anc);
@@ -260,12 +306,12 @@ impl ComplexSelector {
                 let Some(prev) = prev_element_sibling(doc, node) else {
                     return false;
                 };
-                self.matches_at(doc, prev, idx - 1)
+                self.matches_at(doc, prev, idx - 1, state)
             }
             Combinator::GeneralSibling => {
                 let mut curr = prev_element_sibling(doc, node);
                 while let Some(sib) = curr {
-                    if self.matches_at(doc, sib, idx - 1) {
+                    if self.matches_at(doc, sib, idx - 1, state) {
                         return true;
                     }
                     curr = prev_element_sibling(doc, sib);
@@ -293,11 +339,32 @@ impl SelectorList {
         node: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> Option<Specificity> {
+        self.max_matching_specificity_with_state(doc, node, pseudo, &InteractionState::default())
+    }
+
+    pub fn max_matching_specificity_with_state(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        state: &InteractionState,
+    ) -> Option<Specificity> {
         self.selectors
             .iter()
-            .filter(|s| s.matches_for_pseudo(doc, node, pseudo))
+            .filter(|s| s.matches_for_pseudo_with_state(doc, node, pseudo, state))
             .map(ComplexSelector::specificity)
             .max()
+    }
+
+    pub fn matches_with_state(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        state: &InteractionState,
+    ) -> bool {
+        self.selectors
+            .iter()
+            .any(|s| s.matches_for_pseudo_with_state(doc, node, None, state))
     }
 }
 
@@ -411,7 +478,84 @@ fn element_index_from_end(doc: &Document, id: NodeId) -> Option<usize> {
     Some(count)
 }
 
-fn match_pseudo_class(doc: &Document, node: NodeId, pc: &PseudoClass) -> bool {
+fn of_type_index_from_start(doc: &Document, id: NodeId) -> Option<usize> {
+    parent_element(doc, id)?;
+    let target_tag = doc.get(id).tag_name()?;
+    let mut count = 1usize;
+    let mut curr = prev_element_sibling(doc, id);
+    while let Some(prev) = curr {
+        if doc
+            .get(prev)
+            .tag_name()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target_tag))
+        {
+            count += 1;
+        }
+        curr = prev_element_sibling(doc, prev);
+    }
+    Some(count)
+}
+
+fn of_type_index_from_end(doc: &Document, id: NodeId) -> Option<usize> {
+    parent_element(doc, id)?;
+    let target_tag = doc.get(id).tag_name()?;
+    let mut count = 1usize;
+    let mut curr = next_element_sibling(doc, id);
+    while let Some(next) = curr {
+        if doc
+            .get(next)
+            .tag_name()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target_tag))
+        {
+            count += 1;
+        }
+        curr = next_element_sibling(doc, next);
+    }
+    Some(count)
+}
+
+fn has_same_type_prev(doc: &Document, id: NodeId) -> bool {
+    let Some(target_tag) = doc.get(id).tag_name() else {
+        return false;
+    };
+    let mut curr = prev_element_sibling(doc, id);
+    while let Some(prev) = curr {
+        if doc
+            .get(prev)
+            .tag_name()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target_tag))
+        {
+            return true;
+        }
+        curr = prev_element_sibling(doc, prev);
+    }
+    false
+}
+
+fn has_same_type_next(doc: &Document, id: NodeId) -> bool {
+    let Some(target_tag) = doc.get(id).tag_name() else {
+        return false;
+    };
+    let mut curr = next_element_sibling(doc, id);
+    while let Some(next) = curr {
+        if doc
+            .get(next)
+            .tag_name()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target_tag))
+        {
+            return true;
+        }
+        curr = next_element_sibling(doc, next);
+    }
+    false
+}
+
+fn match_pseudo_class(
+    doc: &Document,
+    node: NodeId,
+    pc: &PseudoClass,
+    state: &InteractionState,
+) -> bool {
     match pc {
         PseudoClass::FirstChild => {
             parent_element(doc, node).is_some() && prev_element_sibling(doc, node).is_none()
@@ -423,6 +567,17 @@ fn match_pseudo_class(doc: &Document, node: NodeId, pc: &PseudoClass) -> bool {
             parent_element(doc, node).is_some()
                 && prev_element_sibling(doc, node).is_none()
                 && next_element_sibling(doc, node).is_none()
+        }
+        PseudoClass::FirstOfType => {
+            parent_element(doc, node).is_some() && !has_same_type_prev(doc, node)
+        }
+        PseudoClass::LastOfType => {
+            parent_element(doc, node).is_some() && !has_same_type_next(doc, node)
+        }
+        PseudoClass::OnlyOfType => {
+            parent_element(doc, node).is_some()
+                && !has_same_type_prev(doc, node)
+                && !has_same_type_next(doc, node)
         }
         PseudoClass::Empty => !doc.children(node).any(|child| match doc.get(child).data {
             NodeData::Element { .. } => true,
@@ -441,15 +596,33 @@ fn match_pseudo_class(doc: &Document, node: NodeId, pc: &PseudoClass) -> bool {
         PseudoClass::NthLastChild(pat) => {
             element_index_from_end(doc, node).is_some_and(|i| pat.matches(i))
         }
-        PseudoClass::Not(list) => !list.matches(doc, node),
-        PseudoClass::Is(list) | PseudoClass::Where(list) => list.matches(doc, node),
+        PseudoClass::NthOfType(pat) => {
+            of_type_index_from_start(doc, node).is_some_and(|i| pat.matches(i))
+        }
+        PseudoClass::NthLastOfType(pat) => {
+            of_type_index_from_end(doc, node).is_some_and(|i| pat.matches(i))
+        }
+        PseudoClass::Not(list) => !list.matches_with_state(doc, node, state),
+        PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            list.matches_with_state(doc, node, state)
+        }
         PseudoClass::Link => {
             let n = doc.get(node);
             matches!(n.tag_name(), Some("a" | "area")) && n.get_attribute("href").is_some()
         }
-        PseudoClass::Hover | PseudoClass::Focus | PseudoClass::Active | PseudoClass::Visited => {
-            false
+        PseudoClass::Hover => state.hovered == Some(node),
+        PseudoClass::Focus => state.focused == Some(node),
+        PseudoClass::Active => state.active == Some(node),
+        PseudoClass::Checked => doc.get(node).get_attribute("checked").is_some(),
+        PseudoClass::Disabled => doc.get(node).get_attribute("disabled").is_some(),
+        PseudoClass::Enabled => {
+            let n = doc.get(node);
+            matches!(
+                n.tag_name(),
+                Some("button" | "input" | "select" | "textarea" | "option")
+            ) && n.get_attribute("disabled").is_none()
         }
+        PseudoClass::Visited => false,
     }
 }
 
@@ -735,11 +908,17 @@ impl<'a> SelectorParser<'a> {
                     "first-child" => PseudoClass::FirstChild,
                     "last-child" => PseudoClass::LastChild,
                     "only-child" => PseudoClass::OnlyChild,
+                    "first-of-type" => PseudoClass::FirstOfType,
+                    "last-of-type" => PseudoClass::LastOfType,
+                    "only-of-type" => PseudoClass::OnlyOfType,
                     "empty" => PseudoClass::Empty,
                     "root" => PseudoClass::Root,
                     "hover" => PseudoClass::Hover,
                     "focus" => PseudoClass::Focus,
                     "active" => PseudoClass::Active,
+                    "checked" => PseudoClass::Checked,
+                    "disabled" => PseudoClass::Disabled,
+                    "enabled" => PseudoClass::Enabled,
                     "link" => PseudoClass::Link,
                     "visited" => PseudoClass::Visited,
                     _ => return Err(()),
@@ -756,6 +935,14 @@ impl<'a> SelectorParser<'a> {
                     "nth-last-child" => {
                         let pat = parse_nth_pattern(&inner)?;
                         Ok(SimpleSelector::PseudoClass(PseudoClass::NthLastChild(pat)))
+                    }
+                    "nth-of-type" => {
+                        let pat = parse_nth_pattern(&inner)?;
+                        Ok(SimpleSelector::PseudoClass(PseudoClass::NthOfType(pat)))
+                    }
+                    "nth-last-of-type" => {
+                        let pat = parse_nth_pattern(&inner)?;
+                        Ok(SimpleSelector::PseudoClass(PseudoClass::NthLastOfType(pat)))
                     }
                     "not" => {
                         let list = parse_selector_list(&inner).map_err(|_| ())?;
