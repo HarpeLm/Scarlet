@@ -719,55 +719,151 @@ impl<'a> SelectorParser<'a> {
 }
 
 fn parse_nth_pattern(tokens: &[CssToken]) -> Result<NthPattern, ()> {
-    let mut raw = String::new();
-    for t in tokens {
-        match t {
-            CssToken::Whitespace => {}
-            CssToken::Ident(s) => raw.push_str(s),
-            CssToken::Number { value, is_integer } if *is_integer => {
-                let n = *value as i32;
-                if n >= 0 && !raw.is_empty() && !raw.ends_with(['+', '-']) {
-                    raw.push('+');
-                }
-                raw.push_str(&n.to_string());
-            }
-            CssToken::Dimension {
-                value,
-                is_integer,
-                unit,
-            } if *is_integer => {
-                raw.push_str(&(*value as i32).to_string());
-                raw.push_str(unit);
-            }
-            CssToken::Delim(c) => raw.push(*c),
-            _ => return Err(()),
-        }
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t, CssToken::Whitespace))
+        .unwrap_or(tokens.len());
+    let end = tokens
+        .iter()
+        .rposition(|t| !matches!(t, CssToken::Whitespace))
+        .map_or(start, |i| i + 1);
+    let toks = &tokens[start..end];
+    if toks.is_empty() {
+        return Err(());
     }
 
-    let s = raw.to_ascii_lowercase();
-    match s.as_str() {
-        "odd" => return Ok(NthPattern { a: 2, b: 1 }),
-        "even" => return Ok(NthPattern { a: 2, b: 0 }),
-        _ => {}
-    }
-
-    if let Some(n_pos) = s.find('n') {
-        let a_part = &s[..n_pos];
-        let b_part = &s[n_pos + 1..];
-        let a = match a_part {
-            "" | "+" => 1,
-            "-" => -1,
-            _ => a_part.parse::<i32>().map_err(|_| ())?,
-        };
-        let b = if b_part.is_empty() {
-            0
+    let parse_unsigned_digits = |s: &str| -> Result<i32, ()> {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<i32>().map_err(|_| ())
         } else {
-            b_part.parse::<i32>().map_err(|_| ())?
+            Err(())
+        }
+    };
+
+    let parse_b_tail = |tail: &[CssToken]| -> Result<i32, ()> {
+        let mut i = 0;
+        while matches!(tail.get(i), Some(CssToken::Whitespace)) {
+            i += 1;
+        }
+        if i >= tail.len() {
+            return Ok(0);
+        }
+        match &tail[i] {
+            CssToken::Delim(sign @ ('+' | '-')) => {
+                i += 1;
+                while matches!(tail.get(i), Some(CssToken::Whitespace)) {
+                    i += 1;
+                }
+                if i + 1 != tail.len() {
+                    return Err(());
+                }
+                match &tail[i] {
+                    CssToken::Number {
+                        value,
+                        is_integer: true,
+                    } if *value >= 0.0 => {
+                        let n = *value as i32;
+                        Ok(if *sign == '-' { -n } else { n })
+                    }
+                    _ => Err(()),
+                }
+            }
+            CssToken::Number {
+                value,
+                is_integer: true,
+            } if i + 1 == tail.len() => Ok(*value as i32),
+            _ => Err(()),
+        }
+    };
+
+    let parse_n_tail_ident =
+        |a: i32, ident_lower: &str, rest: &[CssToken]| -> Result<NthPattern, ()> {
+            if ident_lower == "n" || ident_lower == "-n" {
+                let b = parse_b_tail(rest)?;
+                Ok(NthPattern { a, b })
+            } else if ident_lower == "n-" || ident_lower == "-n-" {
+                let mut i = 0;
+                while matches!(rest.get(i), Some(CssToken::Whitespace)) {
+                    i += 1;
+                }
+                if i + 1 != rest.len() {
+                    return Err(());
+                }
+                match &rest[i] {
+                    CssToken::Number {
+                        value,
+                        is_integer: true,
+                    } if *value >= 0.0 => Ok(NthPattern {
+                        a,
+                        b: -(*value as i32),
+                    }),
+                    _ => Err(()),
+                }
+            } else if let Some(digits) = ident_lower
+                .strip_prefix("-n-")
+                .or_else(|| ident_lower.strip_prefix("n-"))
+            {
+                if !rest.is_empty() {
+                    return Err(());
+                }
+                let b = -parse_unsigned_digits(digits)?;
+                Ok(NthPattern { a, b })
+            } else {
+                Err(())
+            }
         };
-        Ok(NthPattern { a, b })
-    } else {
-        let b = s.parse::<i32>().map_err(|_| ())?;
-        Ok(NthPattern { a: 0, b })
+
+    match &toks[0] {
+        CssToken::Ident(s) => {
+            let lower = s.to_ascii_lowercase();
+            if toks.len() == 1 {
+                if lower == "odd" {
+                    return Ok(NthPattern { a: 2, b: 1 });
+                }
+                if lower == "even" {
+                    return Ok(NthPattern { a: 2, b: 0 });
+                }
+            }
+            if lower.starts_with('n') {
+                parse_n_tail_ident(1, &lower, &toks[1..])
+            } else if lower.starts_with("-n") {
+                parse_n_tail_ident(-1, &lower, &toks[1..])
+            } else {
+                Err(())
+            }
+        }
+        CssToken::Delim('+') => match toks.get(1) {
+            Some(CssToken::Ident(s)) => {
+                let lower = s.to_ascii_lowercase();
+                if lower.starts_with('n') {
+                    parse_n_tail_ident(1, &lower, &toks[2..])
+                } else {
+                    Err(())
+                }
+            }
+            _ => Err(()),
+        },
+        CssToken::Number {
+            value,
+            is_integer: true,
+        } if toks.len() == 1 => Ok(NthPattern {
+            a: 0,
+            b: *value as i32,
+        }),
+        CssToken::Dimension {
+            value,
+            is_integer: true,
+            unit,
+        } => {
+            let a = *value as i32;
+            let lower = unit.to_ascii_lowercase();
+            if lower.starts_with('n') {
+                parse_n_tail_ident(a, &lower, &toks[1..])
+            } else {
+                Err(())
+            }
+        }
+        _ => Err(()),
     }
 }
 
