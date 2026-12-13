@@ -1,5 +1,9 @@
+#![allow(clippy::redundant_guards)]
+
 use crate::dom::{Attribute, Document, Namespace, NodeData, NodeId, QuirksMode};
-use crate::tokenizer::{ParseError, State as TokenizerState, Token, Tokenizer};
+use crate::tokenizer::{
+    ParseError, State as TokenizerState, TokenRef, TokenSink, Tokenizer, TokenizerControl,
+};
 
 /// Modes d'insertion du Tree Builder HTML5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,29 +88,12 @@ impl TreeBuilder {
         Self::with_capacity(16)
     }
 
-    /// Traite un token déjà émis (utile pour le mode streaming).
-    pub fn feed_token(&mut self, token: Token, tokenizer: &mut Tokenizer) {
-        self.process_token(token, tokenizer);
-    }
-
     /// Parse un document HTML complet et retourne le `Document` résultant.
     pub fn parse(input: &str) -> (Document, Vec<ParseError>) {
         let mut tokenizer = Tokenizer::new(input);
         let est_nodes = (input.len() / 24).clamp(16, 65_536);
         let mut builder = Self::with_capacity(est_nodes);
-
-        loop {
-            tokenizer.allow_cdata = builder
-                .adjusted_current_node()
-                .and_then(|id| builder.document.get(id).namespace())
-                .is_some_and(|ns| ns != Namespace::Html);
-            let token = tokenizer.next_token();
-            let is_eof = token == Token::EndOfFile;
-            builder.process_token(token, &mut tokenizer);
-            if is_eof {
-                break;
-            }
-        }
+        tokenizer.run(&mut builder);
 
         let mut all_errors = tokenizer.errors;
         all_errors.extend(builder.errors);
@@ -120,7 +107,8 @@ impl TreeBuilder {
         input: &str,
     ) -> (Document, Vec<ParseError>) {
         let mut tokenizer = Tokenizer::new(input);
-        let mut builder = Self::new();
+        let est_nodes = (input.len() / 24).clamp(16, 65_536);
+        let mut builder = Self::with_capacity(est_nodes);
         builder.is_fragment = true;
 
         if context_ns == Namespace::Html {
@@ -150,19 +138,10 @@ impl TreeBuilder {
             .create_element_ns(context_tag, context_ns, vec![]);
         builder.context_element = Some(ctx_id);
         builder.reset_insertion_mode();
-
-        loop {
-            tokenizer.allow_cdata = builder
-                .adjusted_current_node()
-                .and_then(|id| builder.document.get(id).namespace())
-                .is_some_and(|ns| ns != Namespace::Html);
-            let token = tokenizer.next_token();
-            let is_eof = token == Token::EndOfFile;
-            builder.process_token(token, &mut tokenizer);
-            if is_eof {
-                break;
-            }
-        }
+        tokenizer.allow_cdata = builder
+            .adjusted_current_node_ns()
+            .is_some_and(|ns| ns != Namespace::Html);
+        tokenizer.run(&mut builder);
 
         let mut all_errors = tokenizer.errors;
         all_errors.extend(builder.errors);
@@ -261,25 +240,13 @@ impl TreeBuilder {
         }
         let (parent, before) = self.appropriate_insertion_place();
         if let Some(ref_child) = before {
-            // Foster-parented text: fusionner avec le nœud Text juste avant `ref_child` si possible.
-            let children = &self.document.get(parent).children;
-            if let Some(pos) = children.iter().position(|&id| id == ref_child)
-                && pos > 0
-            {
-                let prev_id = children[pos - 1];
-                if let NodeData::Text(existing) = &mut self.document.get_mut(prev_id).data {
-                    existing.push_str(s);
-                    return;
-                }
-            }
-            let text_id = self.document.create_text(s);
-            self.document.insert_before(parent, text_id, ref_child);
+            self.document.insert_text_before(parent, ref_child, s);
         } else {
             self.document.append_text(parent, s);
         }
     }
 
-    fn insert_comment(&mut self, text: String, target: Option<NodeId>) {
+    fn insert_comment(&mut self, text: &str, target: Option<NodeId>) {
         let id = self.document.create_comment(text);
         match target {
             Some(parent) => self.document.append_child(parent, id),
@@ -609,7 +576,7 @@ impl TreeBuilder {
             };
 
             let new_fmt = self.document.create_element(&subj_tag, subj_attrs.clone());
-            let children_to_move: Vec<NodeId> = self.document.get(furthest_block).children.clone();
+            let children_to_move: Vec<NodeId> = self.document.children(furthest_block).collect();
             for child in children_to_move {
                 self.document.append_child(new_fmt, child);
             }
@@ -785,7 +752,7 @@ impl TreeBuilder {
         }
     }
 
-    fn should_use_foreign_content(&self, token: &Token) -> bool {
+    fn should_use_foreign_content(&self, token: &TokenRef<'_>) -> bool {
         let Some(adj) = self.adjusted_current_node() else {
             return false;
         };
@@ -796,52 +763,51 @@ impl TreeBuilder {
             return false;
         }
         if self.is_mathml_text_integration_point(adj) {
-            if matches!(token, Token::Character(_) | Token::CharactersRange(_, _)) {
+            if matches!(token, TokenRef::Character(_) | TokenRef::Characters(_)) {
                 return false;
             }
-            if let Token::StartTag { name, .. } = token
-                && !matches!(name.as_str(), "mglyph" | "malignmark")
+            if let TokenRef::StartTag { name, .. } = token
+                && !matches!(*name, "mglyph" | "malignmark")
             {
                 return false;
             }
         }
         if ns == Namespace::MathMl
             && self.document.get(adj).tag_name() == Some("annotation-xml")
-            && matches!(token, Token::StartTag { name, .. } if name == "svg")
+            && matches!(token, TokenRef::StartTag { name, .. } if *name == "svg")
         {
             return false;
         }
         if self.is_html_integration_point(adj)
             && matches!(
                 token,
-                Token::StartTag { .. } | Token::Character(_) | Token::CharactersRange(_, _)
+                TokenRef::StartTag { .. } | TokenRef::Character(_) | TokenRef::Characters(_)
             )
         {
             return false;
         }
-        !matches!(token, Token::EndOfFile)
+        !matches!(token, TokenRef::EndOfFile)
     }
 
-    fn handle_foreign_content(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_foreign_content(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character('\0') => self.insert_text('\u{FFFD}'),
-            Token::Character(c) => {
+            TokenRef::Character('\0') => self.insert_text('\u{FFFD}'),
+            TokenRef::Character(c) => {
                 if !is_whitespace(c) {
                     self.frameset_ok = false;
                 }
                 self.insert_text(c);
             }
-            Token::CharactersRange(start, end) => {
-                let s = tokenizer.slice(start, end);
+            TokenRef::Characters(s) => {
                 if s.bytes().any(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b' ')) {
                     self.frameset_ok = false;
                 }
                 self.insert_text_str(s);
             }
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag {
-                ref name,
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag {
+                name,
                 ref attributes,
                 ..
             } if is_foreign_breakout_tag(name)
@@ -859,11 +825,11 @@ impl TreeBuilder {
                     }
                     self.open_elements.pop();
                 }
-                self.process_token_as_html(token, tokenizer);
+                self.process_token_as_html(token, ctrl);
             }
-            Token::StartTag {
+            TokenRef::StartTag {
                 name,
-                mut attributes,
+                attributes,
                 self_closing,
             } => {
                 let ns = self
@@ -871,21 +837,21 @@ impl TreeBuilder {
                     .and_then(|id| self.document.get(id).namespace())
                     .unwrap_or(Namespace::Svg);
                 let adjusted_name = if ns == Namespace::Svg {
-                    adjust_svg_tag_name(&name)
+                    adjust_svg_tag_name(name)
                 } else {
-                    name
+                    name.to_string()
                 };
                 if ns == Namespace::Svg {
-                    adjust_svg_attributes(&mut attributes);
+                    adjust_svg_attributes(attributes);
                 } else {
-                    adjust_mathml_attributes(&mut attributes);
+                    adjust_mathml_attributes(attributes);
                 }
-                self.insert_element_ns(&adjusted_name, ns, attributes);
+                self.insert_element_ns(&adjusted_name, ns, std::mem::take(attributes));
                 if self_closing {
                     self.open_elements.pop();
                 }
             }
-            Token::EndTag { ref name, .. } if matches!(name.as_str(), "br" | "p") => {
+            TokenRef::EndTag { name } if matches!(name, "br" | "p") => {
                 while let Some(id) = self.current_node() {
                     if self.document.get(id).namespace() == Some(Namespace::Html)
                         || self.is_html_integration_point(id)
@@ -895,9 +861,9 @@ impl TreeBuilder {
                     }
                     self.open_elements.pop();
                 }
-                self.process_token_as_html(token, tokenizer);
+                self.process_token_as_html(token, ctrl);
             }
-            Token::EndTag { ref name, .. } => {
+            TokenRef::EndTag { name } => {
                 if self
                     .current_tag_name()
                     .is_some_and(|t| !t.eq_ignore_ascii_case(name))
@@ -913,7 +879,7 @@ impl TreeBuilder {
                     }
                     let node = self.document.get(id);
                     if node.namespace() == Some(Namespace::Html) {
-                        self.process_token_as_html(token, tokenizer);
+                        self.process_token_as_html(token, ctrl);
                         return;
                     }
                     if node
@@ -925,20 +891,20 @@ impl TreeBuilder {
                     }
                 }
             }
-            Token::EndOfFile => {}
+            TokenRef::EndOfFile => {}
         }
     }
 
-    fn process_token(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn process_token_ref(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         if self.should_use_foreign_content(&token) {
-            self.handle_foreign_content(token, tokenizer);
+            self.handle_foreign_content(token, ctrl);
             return;
         }
-        self.process_token_as_html(token, tokenizer);
+        self.process_token_as_html(token, ctrl);
     }
 
-    fn process_token_as_html(&mut self, token: Token, tokenizer: &mut Tokenizer) {
-        if let Token::CharactersRange(start, end) = token
+    fn process_token_as_html(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
+        if let TokenRef::Characters(s) = token
             && !matches!(
                 self.mode,
                 InsertionMode::InBody
@@ -951,55 +917,54 @@ impl TreeBuilder {
                     | InsertionMode::InCell
             )
         {
-            let s = tokenizer.slice(start, end).to_string();
             for c in s.chars() {
-                self.process_token_as_html(Token::Character(c), tokenizer);
+                self.process_token_as_html(TokenRef::Character(c), ctrl);
             }
             return;
         }
         match self.mode {
-            InsertionMode::Initial => self.handle_initial(token, tokenizer),
-            InsertionMode::BeforeHtml => self.handle_before_html(token, tokenizer),
-            InsertionMode::BeforeHead => self.handle_before_head(token, tokenizer),
-            InsertionMode::InHead => self.handle_in_head(token, tokenizer),
-            InsertionMode::InHeadNoscript => self.handle_in_head_noscript(token, tokenizer),
-            InsertionMode::AfterHead => self.handle_after_head(token, tokenizer),
-            InsertionMode::InBody => self.handle_in_body(token, tokenizer),
-            InsertionMode::Text => self.handle_text(token, tokenizer),
-            InsertionMode::InTable => self.handle_in_table(token, tokenizer),
-            InsertionMode::InTableText => self.handle_in_table_text(token, tokenizer),
-            InsertionMode::InCaption => self.handle_in_caption(token, tokenizer),
-            InsertionMode::InColumnGroup => self.handle_in_column_group(token, tokenizer),
-            InsertionMode::InTableBody => self.handle_in_table_body(token, tokenizer),
-            InsertionMode::InRow => self.handle_in_row(token, tokenizer),
-            InsertionMode::InCell => self.handle_in_cell(token, tokenizer),
-            InsertionMode::InSelect => self.handle_in_select(token, tokenizer),
-            InsertionMode::InSelectInTable => self.handle_in_select_in_table(token, tokenizer),
-            InsertionMode::InTemplate => self.handle_in_template(token, tokenizer),
-            InsertionMode::AfterBody => self.handle_after_body(token, tokenizer),
-            InsertionMode::InFrameset => self.handle_in_frameset(token, tokenizer),
-            InsertionMode::AfterFrameset => self.handle_after_frameset(token, tokenizer),
-            InsertionMode::AfterAfterBody => self.handle_after_after_body(token, tokenizer),
-            InsertionMode::AfterAfterFrameset => self.handle_after_after_frameset(token, tokenizer),
+            InsertionMode::Initial => self.handle_initial(token, ctrl),
+            InsertionMode::BeforeHtml => self.handle_before_html(token, ctrl),
+            InsertionMode::BeforeHead => self.handle_before_head(token, ctrl),
+            InsertionMode::InHead => self.handle_in_head(token, ctrl),
+            InsertionMode::InHeadNoscript => self.handle_in_head_noscript(token, ctrl),
+            InsertionMode::AfterHead => self.handle_after_head(token, ctrl),
+            InsertionMode::InBody => self.handle_in_body(token, ctrl),
+            InsertionMode::Text => self.handle_text(token, ctrl),
+            InsertionMode::InTable => self.handle_in_table(token, ctrl),
+            InsertionMode::InTableText => self.handle_in_table_text(token, ctrl),
+            InsertionMode::InCaption => self.handle_in_caption(token, ctrl),
+            InsertionMode::InColumnGroup => self.handle_in_column_group(token, ctrl),
+            InsertionMode::InTableBody => self.handle_in_table_body(token, ctrl),
+            InsertionMode::InRow => self.handle_in_row(token, ctrl),
+            InsertionMode::InCell => self.handle_in_cell(token, ctrl),
+            InsertionMode::InSelect => self.handle_in_select(token, ctrl),
+            InsertionMode::InSelectInTable => self.handle_in_select_in_table(token, ctrl),
+            InsertionMode::InTemplate => self.handle_in_template(token, ctrl),
+            InsertionMode::AfterBody => self.handle_after_body(token, ctrl),
+            InsertionMode::InFrameset => self.handle_in_frameset(token, ctrl),
+            InsertionMode::AfterFrameset => self.handle_after_frameset(token, ctrl),
+            InsertionMode::AfterAfterBody => self.handle_after_after_body(token, ctrl),
+            InsertionMode::AfterAfterFrameset => self.handle_after_after_frameset(token, ctrl),
         }
     }
 
-    fn handle_initial(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_initial(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => {}
-            Token::Comment(text) => {
+            TokenRef::Character(c) if is_whitespace(c) => {}
+            TokenRef::Comment(text) => {
                 let root = self.document.root;
                 self.insert_comment(text, Some(root));
             }
-            Token::Doctype {
+            TokenRef::Doctype {
                 name,
                 public_id,
                 system_id,
                 force_quirks,
             } => {
-                let dt_name = name.unwrap_or_default();
-                let pub_id = public_id.unwrap_or_default();
-                let sys_id = system_id.unwrap_or_default();
+                let dt_name = name.unwrap_or("").to_string();
+                let pub_id = public_id.unwrap_or("").to_string();
+                let sys_id = system_id.unwrap_or("").to_string();
                 if force_quirks || dt_name != "html" || is_quirks_doctype(&pub_id, &sys_id) {
                     self.document.quirks_mode = QuirksMode::Quirks;
                 } else if is_limited_quirks_doctype(&pub_id, &sys_id) {
@@ -1016,129 +981,107 @@ impl TreeBuilder {
             other => {
                 self.document.quirks_mode = QuirksMode::Quirks;
                 self.mode = InsertionMode::BeforeHtml;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_before_html(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_before_html(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Doctype { .. } => {}
-            Token::Character(c) if is_whitespace(c) => {}
-            Token::Comment(text) => {
+            TokenRef::Doctype { .. } => {}
+            TokenRef::Character(c) if is_whitespace(c) => {}
+            TokenRef::Comment(text) => {
                 let root = self.document.root;
                 self.insert_comment(text, Some(root));
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
-                self.insert_element("html", attributes.clone());
+                self.insert_element("html", std::mem::take(attributes));
                 self.mode = InsertionMode::BeforeHead;
             }
-            Token::EndTag { ref name, .. }
-                if !matches!(name.as_str(), "head" | "body" | "html" | "br") => {}
+            TokenRef::EndTag { name } if !matches!(name, "head" | "body" | "html" | "br") => {}
             other => {
                 self.insert_element("html", vec![]);
                 self.mode = InsertionMode::BeforeHead;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_before_head(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_before_head(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => {}
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::Character(c) if is_whitespace(c) => {}
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "head" => {
-                let id = self.insert_element("head", attributes.clone());
+                let id = self.insert_element("head", std::mem::take(attributes));
                 self.head_element = Some(id);
                 self.mode = InsertionMode::InHead;
             }
-            Token::EndTag { ref name, .. }
-                if !matches!(name.as_str(), "head" | "body" | "html" | "br") => {}
+            TokenRef::EndTag { name } if !matches!(name, "head" | "body" | "html" | "br") => {}
             other => {
                 let id = self.insert_element("head", vec![]);
                 self.head_element = Some(id);
                 self.mode = InsertionMode::InHead;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_in_head(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_head(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => self.insert_text(c),
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(
-                name.as_str(),
-                "base" | "basefont" | "bgsound" | "link" | "meta"
-            ) =>
-            {
-                self.insert_element(name, attributes.clone());
+            TokenRef::Character(c) if is_whitespace(c) => self.insert_text(c),
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "base" | "basefont" | "bgsound" | "link" | "meta") => {
+                self.insert_element(name, std::mem::take(attributes));
                 self.open_elements.pop();
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "title" => {
-                self.insert_element("title", attributes.clone());
-                tokenizer.set_state(TokenizerState::Rcdata);
+                self.insert_element("title", std::mem::take(attributes));
+                ctrl.next_state = Some(TokenizerState::Rcdata);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "style" | "noframes") => {
-                self.insert_element(name, attributes.clone());
-                tokenizer.set_state(TokenizerState::Rawtext);
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "style" | "noframes") => {
+                self.insert_element(name, std::mem::take(attributes));
+                ctrl.next_state = Some(TokenizerState::Rawtext);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "script" => {
-                self.insert_element("script", attributes.clone());
-                tokenizer.set_state(TokenizerState::ScriptData);
+                self.insert_element("script", std::mem::take(attributes));
+                ctrl.next_state = Some(TokenizerState::ScriptData);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "noscript" => {
-                self.insert_element("noscript", attributes.clone());
+                self.insert_element("noscript", std::mem::take(attributes));
                 self.mode = InsertionMode::InHeadNoscript;
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "template" => {
-                self.insert_element("template", attributes.clone());
+                self.insert_element("template", std::mem::take(attributes));
                 self.active_formatting.push(FormattingEntry::Marker);
                 self.frameset_ok = false;
                 self.mode = InsertionMode::InTemplate;
                 self.template_modes.push(InsertionMode::InTemplate);
             }
-            Token::EndTag { ref name, .. } if name == "template" => {
+            TokenRef::EndTag { name } if name == "template" => {
                 if self
                     .open_elements
                     .iter()
@@ -1151,81 +1094,77 @@ impl TreeBuilder {
                     self.reset_insertion_mode();
                 }
             }
-            Token::EndTag { ref name, .. } if name == "head" => {
+            TokenRef::EndTag { name } if name == "head" => {
                 self.open_elements.pop();
                 self.mode = InsertionMode::AfterHead;
             }
-            Token::EndTag { ref name, .. } if !matches!(name.as_str(), "body" | "html" | "br") => {}
+            TokenRef::EndTag { name } if !matches!(name, "body" | "html" | "br") => {}
             other => {
                 self.open_elements.pop();
                 self.mode = InsertionMode::AfterHead;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_in_head_noscript(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_head_noscript(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Doctype { .. } => {}
-            Token::StartTag { ref name, .. } if name == "html" => {
-                self.handle_in_body(token, tokenizer);
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag { name, .. } if name == "html" => {
+                self.handle_in_body(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "noscript" => {
+            TokenRef::EndTag { name } if name == "noscript" => {
                 self.open_elements.pop();
                 self.mode = InsertionMode::InHead;
             }
-            Token::Character(c) if is_whitespace(c) => {
-                self.handle_in_head(Token::Character(c), tokenizer);
+            TokenRef::Character(c) if is_whitespace(c) => {
+                self.handle_in_head(TokenRef::Character(c), ctrl);
             }
-            Token::Comment(_) => self.handle_in_head(token, tokenizer),
-            Token::StartTag { ref name, .. }
+            TokenRef::Comment(_) => self.handle_in_head(token, ctrl),
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style"
                 ) =>
             {
-                self.handle_in_head(token, tokenizer);
+                self.handle_in_head(token, ctrl);
             }
-            Token::StartTag { ref name, .. } if matches!(name.as_str(), "head" | "noscript") => {}
-            Token::EndTag { ref name, .. } if name == "br" => {
+            TokenRef::StartTag { name, .. } if matches!(name, "head" | "noscript") => {}
+            TokenRef::EndTag { name } if name == "br" => {
                 self.open_elements.pop();
                 self.mode = InsertionMode::InHead;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::EndTag { .. } => {}
+            TokenRef::EndTag { .. } => {}
             other => {
                 self.open_elements.pop();
                 self.mode = InsertionMode::InHead;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_after_head(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_after_head(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => self.insert_text(c),
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::Character(c) if is_whitespace(c) => self.insert_text(c),
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "body" => {
-                self.insert_element("body", attributes.clone());
+                self.insert_element("body", std::mem::take(attributes));
                 self.frameset_ok = false;
                 self.mode = InsertionMode::InBody;
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "frameset" => {
-                self.insert_element("frameset", attributes.clone());
+                self.insert_element("frameset", std::mem::take(attributes));
                 self.mode = InsertionMode::InFrameset;
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "base"
                         | "basefont"
                         | "bgsound"
@@ -1239,30 +1178,29 @@ impl TreeBuilder {
             {
                 if let Some(head_id) = self.head_element {
                     self.open_elements.push(head_id);
-                    self.handle_in_head(token, tokenizer);
+                    self.handle_in_head(token, ctrl);
                     self.open_elements.retain(|&id| id != head_id);
                 }
             }
-            Token::EndTag { ref name, .. } if !matches!(name.as_str(), "body" | "html" | "br") => {}
+            TokenRef::EndTag { name } if !matches!(name, "body" | "html" | "br") => {}
             other => {
                 self.insert_element("body", vec![]);
                 self.mode = InsertionMode::InBody;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_text(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_text(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character('\n') if self.ignore_next_lf => {
+            TokenRef::Character('\n') if self.ignore_next_lf => {
                 self.ignore_next_lf = false;
             }
-            Token::Character(c) => {
+            TokenRef::Character(c) => {
                 self.ignore_next_lf = false;
                 self.insert_text(c);
             }
-            Token::CharactersRange(start, end) => {
-                let s = tokenizer.slice(start, end);
+            TokenRef::Characters(s) => {
                 let slice = if self.ignore_next_lf {
                     self.ignore_next_lf = false;
                     s.strip_prefix('\n').unwrap_or(s)
@@ -1271,12 +1209,12 @@ impl TreeBuilder {
                 };
                 self.insert_text_str(slice);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 self.open_elements.pop();
                 self.mode = self.original_mode;
-                self.process_token(Token::EndOfFile, tokenizer);
+                self.process_token_ref(TokenRef::EndOfFile, ctrl);
             }
-            Token::EndTag { .. } => {
+            TokenRef::EndTag { .. } => {
                 self.open_elements.pop();
                 self.mode = self.original_mode;
             }
@@ -1284,25 +1222,24 @@ impl TreeBuilder {
         }
     }
 
-    fn handle_in_body(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_body(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character('\0') => {}
-            Token::Character('\n') if self.ignore_next_lf => {
+            TokenRef::Character('\0') => {}
+            TokenRef::Character('\n') if self.ignore_next_lf => {
                 self.ignore_next_lf = false;
             }
-            Token::Character(c) if is_whitespace(c) => {
+            TokenRef::Character(c) if is_whitespace(c) => {
                 self.ignore_next_lf = false;
                 self.reconstruct_active_formatting();
                 self.insert_text(c);
             }
-            Token::Character(c) => {
+            TokenRef::Character(c) => {
                 self.ignore_next_lf = false;
                 self.reconstruct_active_formatting();
                 self.frameset_ok = false;
                 self.insert_text(c);
             }
-            Token::CharactersRange(start, end) => {
-                let s = tokenizer.slice(start, end);
+            TokenRef::Characters(s) => {
                 let slice = if self.ignore_next_lf {
                     self.ignore_next_lf = false;
                     s.strip_prefix('\n').unwrap_or(s)
@@ -1320,20 +1257,18 @@ impl TreeBuilder {
                     self.insert_text_str(slice);
                 }
             }
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::EndOfFile => {
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::EndOfFile => {
                 if !self.template_modes.is_empty() {
-                    self.handle_in_template(Token::EndOfFile, tokenizer);
+                    self.handle_in_template(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
                 let has_template = self
                     .open_elements
@@ -1354,11 +1289,9 @@ impl TreeBuilder {
                 }
             }
 
-            Token::StartTag { ref name, .. } if name == "head" => {}
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag { name, .. } if name == "head" => {}
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "body" => {
                 let has_template = self
                     .open_elements
@@ -1383,24 +1316,22 @@ impl TreeBuilder {
                     }
                 }
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "frameset" => {
                 if !self.is_fragment && self.frameset_ok && self.open_elements.len() >= 2 {
                     let body_id = self.open_elements[1];
                     let html_id = self.open_elements[0];
                     self.document.remove_child(html_id, body_id);
                     self.open_elements.truncate(1);
-                    self.insert_element("frameset", attributes.clone());
+                    self.insert_element("frameset", std::mem::take(attributes));
                     self.mode = InsertionMode::InFrameset;
                 }
             }
 
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "caption"
                         | "col"
                         | "colgroup"
@@ -1413,36 +1344,30 @@ impl TreeBuilder {
                         | "tr"
                 ) => {}
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "rb" | "rtc") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "rb" | "rtc") => {
                 if self.has_in_default_scope("ruby") {
                     self.generate_implied_end_tags(None);
                 }
                 self.reconstruct_active_formatting();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "rp" | "rt") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "rp" | "rt") => {
                 if self.has_in_default_scope("ruby") {
                     self.generate_implied_end_tags(Some("rtc"));
                 }
                 self.reconstruct_active_formatting();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if matches!(
-                name.as_str(),
+                name,
                 "base"
                     | "basefont"
                     | "bgsound"
@@ -1456,24 +1381,22 @@ impl TreeBuilder {
             ) =>
             {
                 self.handle_in_head(
-                    Token::StartTag {
-                        name: name.clone(),
-                        attributes: attributes.clone(),
+                    TokenRef::StartTag {
+                        name,
+                        attributes,
                         self_closing: false,
                     },
-                    tokenizer,
+                    ctrl,
                 );
             }
-            Token::EndTag { ref name, .. } if name == "template" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::EndTag { name } if name == "template" => {
+                self.handle_in_head(token, ctrl);
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if matches!(
-                name.as_str(),
+                name,
                 "address"
                     | "article"
                     | "aside"
@@ -1502,14 +1425,12 @@ impl TreeBuilder {
             ) =>
             {
                 self.close_p_element();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
                 self.close_p_element();
                 if self
                     .current_tag_name()
@@ -1517,13 +1438,11 @@ impl TreeBuilder {
                 {
                     self.open_elements.pop();
                 }
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "li" => {
                 self.frameset_ok = false;
                 for &id in self.open_elements.iter().rev() {
@@ -1539,14 +1458,12 @@ impl TreeBuilder {
                     }
                 }
                 self.close_p_element();
-                self.insert_element("li", attributes.clone());
+                self.insert_element("li", std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "dd" | "dt") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "dd" | "dt") => {
                 self.frameset_ok = false;
                 for &id in self.open_elements.iter().rev() {
                     if let Some(tag) = self.document.get(id).tag_name() {
@@ -1562,13 +1479,11 @@ impl TreeBuilder {
                     }
                 }
                 self.close_p_element();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "a" => {
                 let existing_a = self
                     .active_formatting
@@ -1587,176 +1502,151 @@ impl TreeBuilder {
                     self.open_elements.retain(|&id| id != a_id);
                 }
                 self.reconstruct_active_formatting();
-                let id = self.insert_element("a", attributes.clone());
-                self.push_active_formatting(id, "a", attributes.clone());
+                let attrs = std::mem::take(attributes);
+                let id = self.insert_element("a", attrs.clone());
+                self.push_active_formatting(id, "a", attrs);
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "nobr" => {
                 self.reconstruct_active_formatting();
                 if self.has_in_default_scope("nobr") {
                     self.run_adoption_agency("nobr");
                     self.reconstruct_active_formatting();
                 }
-                let id = self.insert_element("nobr", attributes.clone());
-                self.push_active_formatting(id, "nobr", attributes.clone());
+                let attrs = std::mem::take(attributes);
+                let id = self.insert_element("nobr", attrs.clone());
+                self.push_active_formatting(id, "nobr", attrs);
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if is_formatting_tag(name) => {
                 self.reconstruct_active_formatting();
-                let id = self.insert_element(name, attributes.clone());
-                self.push_active_formatting(id, name, attributes.clone());
+                let attrs = std::mem::take(attributes);
+                let id = self.insert_element(name, attrs.clone());
+                self.push_active_formatting(id, name, attrs);
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "button" => {
                 if self.has_in_default_scope("button") {
                     self.generate_implied_end_tags(None);
                     self.pop_until("button");
                 }
                 self.reconstruct_active_formatting();
-                self.insert_element("button", attributes.clone());
+                self.insert_element("button", std::mem::take(attributes));
                 self.frameset_ok = false;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "image" => {
                 self.reconstruct_active_formatting();
-                self.insert_element("img", attributes.clone());
+                self.insert_element("img", std::mem::take(attributes));
                 self.open_elements.pop();
                 self.frameset_ok = false;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "hr" => {
                 self.close_p_element();
                 self.reconstruct_active_formatting();
-                self.insert_element("hr", attributes.clone());
+                self.insert_element("hr", std::mem::take(attributes));
                 self.open_elements.pop();
                 self.frameset_ok = false;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "optgroup" | "option") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "optgroup" | "option") => {
                 if self.current_tag_name() == Some("option") {
                     self.open_elements.pop();
                 }
                 self.reconstruct_active_formatting();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "applet" | "marquee" | "object") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "applet" | "marquee" | "object") => {
                 self.reconstruct_active_formatting();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
                 self.active_formatting.push(FormattingEntry::Marker);
                 self.frameset_ok = false;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if is_void_element(name) => {
-                self.reconstruct_active_formatting();
-                self.insert_element(name, attributes.clone());
-                self.open_elements.pop();
                 let is_hidden_input = name == "input"
                     && attributes
                         .iter()
                         .any(|a| a.name == "type" && a.value.eq_ignore_ascii_case("hidden"));
-                let keeps_frameset = matches!(name.as_str(), "param" | "source" | "track");
+                let keeps_frameset = matches!(name, "param" | "source" | "track");
+                self.reconstruct_active_formatting();
+                self.insert_element(name, std::mem::take(attributes));
+                self.open_elements.pop();
                 if !is_hidden_input && !keeps_frameset {
                     self.frameset_ok = false;
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "textarea" => {
-                self.insert_element("textarea", attributes.clone());
+                self.insert_element("textarea", std::mem::take(attributes));
                 self.ignore_next_lf = true;
-                tokenizer.set_state(TokenizerState::Rcdata);
+                ctrl.next_state = Some(TokenizerState::Rcdata);
                 self.original_mode = self.mode;
                 self.frameset_ok = false;
                 self.mode = InsertionMode::Text;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "pre" | "listing") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "pre" | "listing") => {
                 self.close_p_element();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
                 self.ignore_next_lf = true;
                 self.frameset_ok = false;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "xmp" => {
                 self.close_p_element();
                 self.reconstruct_active_formatting();
                 self.frameset_ok = false;
-                self.insert_element("xmp", attributes.clone());
-                tokenizer.set_state(TokenizerState::Rawtext);
+                self.insert_element("xmp", std::mem::take(attributes));
+                ctrl.next_state = Some(TokenizerState::Rawtext);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "iframe" | "noembed") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "iframe" | "noembed") => {
                 self.frameset_ok = false;
-                self.insert_element(name, attributes.clone());
-                tokenizer.set_state(TokenizerState::Rawtext);
+                self.insert_element(name, std::mem::take(attributes));
+                ctrl.next_state = Some(TokenizerState::Rawtext);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "plaintext" => {
                 self.close_p_element();
-                self.insert_element("plaintext", attributes.clone());
-                tokenizer.set_state(TokenizerState::Plaintext);
+                self.insert_element("plaintext", std::mem::take(attributes));
+                ctrl.next_state = Some(TokenizerState::Plaintext);
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "form" => {
                 if self.form_element.is_none()
                     || self
@@ -1765,7 +1655,7 @@ impl TreeBuilder {
                         .any(|&id| self.document.get(id).tag_name() == Some("template"))
                 {
                     self.close_p_element();
-                    let id = self.insert_element("form", attributes.clone());
+                    let id = self.insert_element("form", std::mem::take(attributes));
                     if !self
                         .open_elements
                         .iter()
@@ -1776,13 +1666,11 @@ impl TreeBuilder {
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "select" => {
                 self.reconstruct_active_formatting();
-                self.insert_element("select", attributes.clone());
+                self.insert_element("select", std::mem::take(attributes));
                 self.frameset_ok = false;
                 self.mode = match self.mode {
                     InsertionMode::InTable
@@ -1794,77 +1682,66 @@ impl TreeBuilder {
                 };
             }
 
-            Token::StartTag {
-                ref name,
-                mut attributes,
+            TokenRef::StartTag {
+                name,
+                attributes,
                 self_closing,
             } if name == "svg" => {
                 self.reconstruct_active_formatting();
-                adjust_svg_attributes(&mut attributes);
-                self.insert_element_ns("svg", Namespace::Svg, attributes);
+                adjust_svg_attributes(attributes);
+                self.insert_element_ns("svg", Namespace::Svg, std::mem::take(attributes));
                 if self_closing {
                     self.open_elements.pop();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                mut attributes,
+            TokenRef::StartTag {
+                name,
+                attributes,
                 self_closing,
             } if name == "math" => {
                 self.reconstruct_active_formatting();
-                adjust_mathml_attributes(&mut attributes);
-                self.insert_element_ns("math", Namespace::MathMl, attributes);
+                adjust_mathml_attributes(attributes);
+                self.insert_element_ns("math", Namespace::MathMl, std::mem::take(attributes));
                 if self_closing {
                     self.open_elements.pop();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "table" => {
                 if self.document.quirks_mode != QuirksMode::Quirks {
                     self.close_p_element();
                 }
-                self.insert_element("table", attributes.clone());
+                self.insert_element("table", std::mem::take(attributes));
                 self.frameset_ok = false;
                 self.mode = InsertionMode::InTable;
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } => {
                 self.reconstruct_active_formatting();
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
             }
 
-            Token::EndTag { ref name, .. } if name == "body" => {
+            TokenRef::EndTag { name } if name == "body" => {
                 if self.has_in_default_scope("body") {
                     self.mode = InsertionMode::AfterBody;
                 }
             }
 
-            Token::EndTag { ref name, .. } if name == "html" => {
+            TokenRef::EndTag { name } if name == "html" => {
                 if self.has_in_default_scope("body") {
                     self.mode = InsertionMode::AfterBody;
-                    self.process_token(
-                        Token::EndTag {
-                            name: "html".into(),
-                            attributes: vec![],
-                            self_closing: false,
-                        },
-                        tokenizer,
-                    );
+                    self.process_token_ref(TokenRef::EndTag { name: "html" }, ctrl);
                 }
             }
 
-            Token::EndTag { ref name, .. }
+            TokenRef::EndTag { name }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "address"
                         | "article"
                         | "aside"
@@ -1900,9 +1777,7 @@ impl TreeBuilder {
                 }
             }
 
-            Token::EndTag { ref name, .. }
-                if matches!(name.as_str(), "applet" | "marquee" | "object") =>
-            {
+            TokenRef::EndTag { name } if matches!(name, "applet" | "marquee" | "object") => {
                 if self.has_in_default_scope(name) {
                     self.generate_implied_end_tags(None);
                     self.pop_until(name);
@@ -1910,14 +1785,14 @@ impl TreeBuilder {
                 }
             }
 
-            Token::EndTag { ref name, .. } if matches!(name.as_str(), "dd" | "dt") => {
+            TokenRef::EndTag { name } if matches!(name, "dd" | "dt") => {
                 if self.has_in_default_scope(name) {
                     self.generate_implied_end_tags(Some(name));
                     self.pop_until(name);
                 }
             }
 
-            Token::EndTag { ref name, .. } if name == "form" => {
+            TokenRef::EndTag { name } if name == "form" => {
                 let has_template = self
                     .open_elements
                     .iter()
@@ -1936,22 +1811,22 @@ impl TreeBuilder {
                 }
             }
 
-            Token::EndTag { ref name, .. } if name == "p" => {
+            TokenRef::EndTag { name } if name == "p" => {
                 if !self.has_in_button_scope("p") {
                     self.insert_element("p", vec![]);
                 }
                 self.close_p_element();
             }
 
-            Token::EndTag { ref name, .. } if name == "li" => {
+            TokenRef::EndTag { name } if name == "li" => {
                 if self.has_in_list_item_scope("li") {
                     self.generate_implied_end_tags(Some("li"));
                     self.pop_until("li");
                 }
             }
 
-            Token::EndTag { ref name, .. }
-                if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") =>
+            TokenRef::EndTag { name }
+                if matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") =>
             {
                 if self.has_in_default_scope("h1")
                     || self.has_in_default_scope("h2")
@@ -1974,17 +1849,17 @@ impl TreeBuilder {
                 }
             }
 
-            Token::EndTag { ref name, .. } if is_formatting_tag(name) => {
+            TokenRef::EndTag { name } if is_formatting_tag(name) => {
                 self.run_adoption_agency(name);
             }
 
-            Token::EndTag { ref name, .. } if name == "br" => {
+            TokenRef::EndTag { name } if name == "br" => {
                 self.reconstruct_active_formatting();
                 self.insert_element("br", vec![]);
                 self.open_elements.pop();
             }
 
-            Token::EndTag { ref name, .. } if matches!(name.as_str(), "br" | "p") => {
+            TokenRef::EndTag { name } if matches!(name, "br" | "p") => {
                 while let Some(id) = self.current_node() {
                     if self.document.get(id).namespace() == Some(Namespace::Html)
                         || self.is_html_integration_point(id)
@@ -1994,17 +1869,17 @@ impl TreeBuilder {
                     }
                     self.open_elements.pop();
                 }
-                self.process_token_as_html(token, tokenizer);
+                self.process_token_as_html(token, ctrl);
             }
-            Token::EndTag { ref name, .. } => {
+            TokenRef::EndTag { name } => {
                 self.any_other_end_tag(name);
             }
         }
     }
 
-    fn handle_in_table(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_table(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c)
+            TokenRef::Character(c)
                 if matches!(
                     self.current_tag_name(),
                     Some("table" | "tbody" | "tfoot" | "thead" | "tr")
@@ -2013,110 +1888,98 @@ impl TreeBuilder {
                 self.pending_table_chars.clear();
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::InTableText;
-                self.process_token(Token::Character(c), tokenizer);
+                self.process_token_ref(TokenRef::Character(c), ctrl);
             }
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag { ref name, .. } if name == "table" => {
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag { name, .. } if name == "table" => {
                 if self.has_in_table_scope("table") {
                     self.pop_until("table");
                     self.reset_insertion_mode();
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "caption" => {
                 self.clear_stack_back_to(&["table", "template", "html"]);
                 self.active_formatting.push(FormattingEntry::Marker);
-                self.insert_element("caption", attributes.clone());
+                self.insert_element("caption", std::mem::take(attributes));
                 self.mode = InsertionMode::InCaption;
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "colgroup" => {
                 self.clear_stack_back_to(&["table", "template", "html"]);
-                self.insert_element("colgroup", attributes.clone());
+                self.insert_element("colgroup", std::mem::take(attributes));
                 self.mode = InsertionMode::InColumnGroup;
             }
-            Token::StartTag { ref name, .. } if name == "col" => {
+            TokenRef::StartTag { name, .. } if name == "col" => {
                 self.clear_stack_back_to(&["table", "template", "html"]);
                 self.insert_element("colgroup", vec![]);
                 self.mode = InsertionMode::InColumnGroup;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "tbody" | "thead" | "tfoot") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "tbody" | "thead" | "tfoot") => {
                 self.clear_stack_back_to(&["table", "template", "html"]);
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
                 self.mode = InsertionMode::InTableBody;
             }
-            Token::StartTag { ref name, .. } if matches!(name.as_str(), "tr" | "td" | "th") => {
+            TokenRef::StartTag { name, .. } if matches!(name, "tr" | "td" | "th") => {
                 self.clear_stack_back_to(&["table", "template", "html"]);
                 self.insert_element("tbody", vec![]);
                 self.mode = InsertionMode::InTableBody;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "style" | "script" | "template") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "style" | "script" | "template") => {
                 self.handle_in_head(
-                    Token::StartTag {
-                        name: name.clone(),
-                        attributes: attributes.clone(),
+                    TokenRef::StartTag {
+                        name,
+                        attributes,
                         self_closing: false,
                     },
-                    tokenizer,
+                    ctrl,
                 );
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "input"
                 && attributes
                     .iter()
                     .any(|a| a.name == "type" && a.value.eq_ignore_ascii_case("hidden")) =>
             {
-                self.insert_element("input", attributes.clone());
+                self.insert_element("input", std::mem::take(attributes));
                 self.open_elements.pop();
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "form" => {
                 let has_template = self
                     .open_elements
                     .iter()
                     .any(|&id| self.document.get(id).tag_name() == Some("template"));
                 if !has_template && self.form_element.is_none() {
-                    let id = self.insert_element("form", attributes.clone());
+                    let id = self.insert_element("form", std::mem::take(attributes));
                     self.form_element = Some(id);
                     self.open_elements.pop();
                 }
             }
-            Token::EndTag { ref name, .. } if name == "template" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::EndTag { name } if name == "template" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "table" => {
+            TokenRef::EndTag { name } if name == "table" => {
                 if self.has_in_table_scope("table") {
                     self.pop_until("table");
                     self.reset_insertion_mode();
                 }
             }
-            Token::EndTag { ref name, .. }
+            TokenRef::EndTag { name }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "body"
                         | "caption"
                         | "col"
@@ -2129,7 +1992,7 @@ impl TreeBuilder {
                         | "thead"
                         | "tr"
                 ) => {}
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 let open_opt = self
                     .open_elements
                     .iter()
@@ -2139,25 +2002,24 @@ impl TreeBuilder {
                 if let Some(opt_id) = open_opt {
                     self.sync_selectedcontent(opt_id);
                 }
-                self.handle_in_body(token, tokenizer);
+                self.handle_in_body(token, ctrl);
             }
             other => {
                 self.foster_parenting = true;
-                self.handle_in_body(other, tokenizer);
+                self.handle_in_body(other, ctrl);
                 self.foster_parenting = false;
             }
         }
     }
 
-    fn handle_in_table_text(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_table_text(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character('\0') => {}
-            Token::Character(c) => {
+            TokenRef::Character('\0') => {}
+            TokenRef::Character(c) => {
                 self.pending_table_chars.push(c);
             }
-            Token::CharactersRange(start, end) => {
-                self.pending_table_chars
-                    .push_str(tokenizer.slice(start, end));
+            TokenRef::Characters(s) => {
+                self.pending_table_chars.push_str(s);
             }
             other => {
                 let pending = std::mem::take(&mut self.pending_table_chars);
@@ -2178,14 +2040,14 @@ impl TreeBuilder {
                     }
                 }
                 self.mode = self.original_mode;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_in_caption(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_caption(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::EndTag { ref name, .. } if name == "caption" => {
+            TokenRef::EndTag { name } if name == "caption" => {
                 if self.has_in_table_scope("caption") {
                     self.generate_implied_end_tags(None);
                     self.pop_until("caption");
@@ -2193,9 +2055,9 @@ impl TreeBuilder {
                     self.mode = InsertionMode::InTable;
                 }
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "caption"
                         | "col"
                         | "colgroup"
@@ -2212,49 +2074,47 @@ impl TreeBuilder {
                     self.pop_until("caption");
                     self.clear_active_formatting_to_marker();
                     self.mode = InsertionMode::InTable;
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            Token::EndTag { ref name, .. } if name == "table" => {
+            TokenRef::EndTag { name } if name == "table" => {
                 if self.has_in_table_scope("caption") {
                     self.generate_implied_end_tags(None);
                     self.pop_until("caption");
                     self.clear_active_formatting_to_marker();
                     self.mode = InsertionMode::InTable;
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            other => self.handle_in_body(other, tokenizer),
+            other => self.handle_in_body(other, ctrl),
         }
     }
 
-    fn handle_in_column_group(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_column_group(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => self.insert_text(c),
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::Character(c) if is_whitespace(c) => self.insert_text(c),
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "col" => {
-                self.insert_element("col", attributes.clone());
+                self.insert_element("col", std::mem::take(attributes));
                 self.open_elements.pop();
             }
-            Token::StartTag { ref name, .. } if name == "template" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::StartTag { name, .. } if name == "template" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "template" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::EndTag { name } if name == "template" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "colgroup" => {
+            TokenRef::EndTag { name } if name == "colgroup" => {
                 if self.current_tag_name() == Some("colgroup") {
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTable;
                 }
             }
-            Token::EndTag { ref name, .. } if name == "col" => {}
-            Token::EndOfFile => {
+            TokenRef::EndTag { name } if name == "col" => {}
+            TokenRef::EndOfFile => {
                 let open_opt = self
                     .open_elements
                     .iter()
@@ -2264,38 +2124,36 @@ impl TreeBuilder {
                 if let Some(opt_id) = open_opt {
                     self.sync_selectedcontent(opt_id);
                 }
-                self.handle_in_body(token, tokenizer);
+                self.handle_in_body(token, ctrl);
             }
             other => {
                 if self.current_tag_name() == Some("colgroup") {
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTable;
-                    self.process_token(other, tokenizer);
+                    self.process_token_ref(other, ctrl);
                 }
             }
         }
     }
 
-    fn handle_in_table_body(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_table_body(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "tr" => {
                 self.clear_stack_back_to(&["tbody", "thead", "tfoot", "template", "html"]);
-                self.insert_element("tr", attributes.clone());
+                self.insert_element("tr", std::mem::take(attributes));
                 self.mode = InsertionMode::InRow;
             }
-            Token::StartTag { ref name, .. } if matches!(name.as_str(), "td" | "th") => {
+            TokenRef::StartTag { name, .. } if matches!(name, "td" | "th") => {
                 self.clear_stack_back_to(&["tbody", "thead", "tfoot", "template", "html"]);
                 self.insert_element("tr", vec![]);
                 self.mode = InsertionMode::InRow;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "caption" | "col" | "colgroup" | "tbody" | "thead" | "tfoot"
                 ) =>
             {
@@ -2306,45 +2164,41 @@ impl TreeBuilder {
                     self.clear_stack_back_to(&["tbody", "thead", "tfoot", "template", "html"]);
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTable;
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            Token::EndTag { ref name, .. }
-                if matches!(name.as_str(), "tbody" | "thead" | "tfoot") =>
-            {
+            TokenRef::EndTag { name } if matches!(name, "tbody" | "thead" | "tfoot") => {
                 if self.has_in_table_scope(name) {
                     self.clear_stack_back_to(&["tbody", "thead", "tfoot", "template", "html"]);
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTable;
                 }
             }
-            Token::EndTag { ref name, .. } if name == "table" => {
+            TokenRef::EndTag { name } if name == "table" => {
                 if self.has_in_table_scope("table") {
                     self.clear_stack_back_to(&["tbody", "thead", "tfoot", "template", "html"]);
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTable;
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            other => self.handle_in_table(other, tokenizer),
+            other => self.handle_in_table(other, ctrl),
         }
     }
 
-    fn handle_in_row(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_row(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if matches!(name.as_str(), "td" | "th") => {
+            TokenRef::StartTag {
+                name, attributes, ..
+            } if matches!(name, "td" | "th") => {
                 self.clear_stack_back_to(&["tr", "template", "html"]);
-                self.insert_element(name, attributes.clone());
+                self.insert_element(name, std::mem::take(attributes));
                 self.mode = InsertionMode::InCell;
                 self.active_formatting.push(FormattingEntry::Marker);
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "tr" | "tbody" | "thead" | "tfoot" | "caption" | "col" | "colgroup"
                 ) =>
             {
@@ -2352,33 +2206,31 @@ impl TreeBuilder {
                     self.clear_stack_back_to(&["tr", "template", "html"]);
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTableBody;
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            Token::EndTag { ref name, .. } if name == "tr" => {
+            TokenRef::EndTag { name } if name == "tr" => {
                 if self.has_in_table_scope("tr") {
                     self.clear_stack_back_to(&["tr", "template", "html"]);
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTableBody;
                 }
             }
-            Token::EndTag { ref name, .. }
-                if matches!(name.as_str(), "table" | "tbody" | "thead" | "tfoot") =>
-            {
+            TokenRef::EndTag { name } if matches!(name, "table" | "tbody" | "thead" | "tfoot") => {
                 if self.has_in_table_scope("tr") {
                     self.clear_stack_back_to(&["tr", "template", "html"]);
                     self.open_elements.pop();
                     self.mode = InsertionMode::InTableBody;
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            other => self.handle_in_table(other, tokenizer),
+            other => self.handle_in_table(other, ctrl),
         }
     }
 
-    fn handle_in_cell(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_cell(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::EndTag { ref name, .. } if matches!(name.as_str(), "td" | "th") => {
+            TokenRef::EndTag { name } if matches!(name, "td" | "th") => {
                 if self.has_in_table_scope(name) {
                     self.generate_implied_end_tags(None);
                     self.pop_until(name);
@@ -2386,9 +2238,9 @@ impl TreeBuilder {
                     self.mode = InsertionMode::InRow;
                 }
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "caption"
                         | "col"
                         | "colgroup"
@@ -2402,18 +2254,18 @@ impl TreeBuilder {
             {
                 if self.has_in_table_scope("td") || self.has_in_table_scope("th") {
                     self.close_cell();
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            Token::EndTag { ref name, .. }
-                if matches!(name.as_str(), "table" | "tbody" | "thead" | "tfoot" | "tr") =>
+            TokenRef::EndTag { name }
+                if matches!(name, "table" | "tbody" | "thead" | "tfoot" | "tr") =>
             {
                 if self.has_in_table_scope(name) {
                     self.close_cell();
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            other => self.handle_in_body(other, tokenizer),
+            other => self.handle_in_body(other, ctrl),
         }
     }
 
@@ -2449,7 +2301,8 @@ impl TreeBuilder {
     }
 
     fn find_descendant_tag(&self, root: NodeId, target: &str) -> Option<NodeId> {
-        for &child in &self.document.get(root).children {
+        let children: Vec<NodeId> = self.document.children(root).collect();
+        for child in children {
             if self.document.get(child).tag_name() == Some(target) {
                 return Some(child);
             }
@@ -2478,7 +2331,7 @@ impl TreeBuilder {
             .get(option_id)
             .get_attribute("selected")
             .is_some();
-        let sc_empty = self.document.get(sc_id).children.is_empty();
+        let sc_empty = self.document.first_child(sc_id).is_none();
         if sc_empty || is_selected {
             self.document.clear_children(sc_id);
             self.document.clone_children_into(option_id, sc_id);
@@ -2493,41 +2346,37 @@ impl TreeBuilder {
         }
     }
 
-    fn handle_in_select(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_select(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character('\0') => {}
-            Token::Character(c) => {
+            TokenRef::Character('\0') => {}
+            TokenRef::Character(c) => {
                 self.reconstruct_active_formatting();
                 self.insert_text(c);
             }
-            Token::CharactersRange(start, end) => {
+            TokenRef::Characters(s) => {
                 self.reconstruct_active_formatting();
-                self.insert_text_str(tokenizer.slice(start, end));
+                self.insert_text_str(s);
             }
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::Doctype { .. } => {}
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::Doctype { .. } => {}
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "option" => {
                 self.pop_option_if_current();
                 self.reconstruct_active_formatting();
-                self.insert_element("option", attributes.clone());
+                self.insert_element("option", std::mem::take(attributes));
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "optgroup" => {
                 self.pop_option_if_current();
                 if self.current_tag_name() == Some("optgroup") {
                     self.open_elements.pop();
                 }
                 self.reconstruct_active_formatting();
-                self.insert_element("optgroup", attributes.clone());
+                self.insert_element("optgroup", std::mem::take(attributes));
             }
-            Token::EndTag { ref name, .. } if name == "optgroup" => {
+            TokenRef::EndTag { name } if name == "optgroup" => {
                 if self.current_tag_name() == Some("option")
                     && self.open_elements.len() >= 2
                     && self
@@ -2542,10 +2391,10 @@ impl TreeBuilder {
                     self.open_elements.pop();
                 }
             }
-            Token::EndTag { ref name, .. } if name == "option" => {
+            TokenRef::EndTag { name } if name == "option" => {
                 self.pop_option_if_current();
             }
-            Token::EndTag { ref name, .. } if name == "select" => {
+            TokenRef::EndTag { name } if name == "select" => {
                 if self.has_in_select_scope("select") {
                     let open_opt = self
                         .open_elements
@@ -2560,30 +2409,28 @@ impl TreeBuilder {
                     self.reset_insertion_mode();
                 }
             }
-            Token::StartTag { ref name, .. } if name == "select" => {
+            TokenRef::StartTag { name, .. } if name == "select" => {
                 if self.has_in_default_scope("select") {
                     self.pop_until("select");
                     self.reset_insertion_mode();
                 }
             }
-            Token::StartTag { ref name, .. } if matches!(name.as_str(), "input" | "textarea") => {
+            TokenRef::StartTag { name, .. } if matches!(name, "input" | "textarea") => {
                 if self.has_in_select_scope("select") {
                     self.pop_until("select");
                     self.reset_insertion_mode();
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 } else if self.is_fragment && name == "textarea" {
-                    self.handle_in_body(token, tokenizer);
+                    self.handle_in_body(token, ctrl);
                 }
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "menuitem" => {
-                self.insert_element("menuitem", attributes.clone());
+                self.insert_element("menuitem", std::mem::take(attributes));
                 self.open_elements.pop();
             }
-            Token::StartTag { ref name, .. } if name == "hr" => {
+            TokenRef::StartTag { name, .. } if name == "hr" => {
                 self.pop_option_if_current();
                 if self.current_tag_name() == Some("optgroup") {
                     self.open_elements.pop();
@@ -2592,13 +2439,13 @@ impl TreeBuilder {
                 self.open_elements.pop();
                 self.frameset_ok = false;
             }
-            Token::StartTag { ref name, .. } if matches!(name.as_str(), "script" | "template") => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::StartTag { name, .. } if matches!(name, "script" | "template") => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "template" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::EndTag { name } if name == "template" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 let open_opt = self
                     .open_elements
                     .iter()
@@ -2608,24 +2455,24 @@ impl TreeBuilder {
                 if let Some(opt_id) = open_opt {
                     self.sync_selectedcontent(opt_id);
                 }
-                self.handle_in_body(token, tokenizer);
+                self.handle_in_body(token, ctrl);
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if !matches!(
-                    name.as_str(),
+                    name,
                     "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" | "html"
                 ) =>
             {
-                self.handle_in_body(token, tokenizer);
+                self.handle_in_body(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if is_formatting_tag(name) => {
+            TokenRef::EndTag { name } if is_formatting_tag(name) => {
                 if self.has_in_scope(name, &["select", "html", "template"], true) {
                     self.run_adoption_agency(name);
                 }
             }
-            Token::EndTag { ref name, .. }
+            TokenRef::EndTag { name }
                 if !matches!(
-                    name.as_str(),
+                    name,
                     "caption"
                         | "table"
                         | "tbody"
@@ -2639,51 +2486,51 @@ impl TreeBuilder {
                         | "form"
                 ) =>
             {
-                self.handle_in_body(token, tokenizer);
+                self.handle_in_body(token, ctrl);
             }
             _ => {}
         }
     }
 
-    fn handle_in_select_in_table(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_select_in_table(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
                 ) =>
             {
                 self.pop_until("select");
                 self.reset_insertion_mode();
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::EndTag { ref name, .. }
+            TokenRef::EndTag { name }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
                 ) =>
             {
                 if self.has_in_table_scope(name) {
                     self.pop_until("select");
                     self.reset_insertion_mode();
-                    self.process_token(token, tokenizer);
+                    self.process_token_ref(token, ctrl);
                 }
             }
-            other => self.handle_in_select(other, tokenizer),
+            other => self.handle_in_select(other, ctrl),
         }
     }
 
-    fn handle_in_template(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_template(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(_)
-            | Token::CharactersRange(_, _)
-            | Token::Comment(_)
-            | Token::Doctype { .. } => {
-                self.handle_in_body(token, tokenizer);
+            TokenRef::Character(_)
+            | TokenRef::Characters(_)
+            | TokenRef::Comment(_)
+            | TokenRef::Doctype { .. } => {
+                self.handle_in_body(token, ctrl);
             }
-            Token::StartTag { ref name, .. }
+            TokenRef::StartTag { name, .. }
                 if matches!(
-                    name.as_str(),
+                    name,
                     "base"
                         | "basefont"
                         | "bgsound"
@@ -2696,47 +2543,44 @@ impl TreeBuilder {
                         | "title"
                 ) =>
             {
-                self.handle_in_head(token, tokenizer);
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "template" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::EndTag { name } if name == "template" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::StartTag { ref name, .. }
-                if matches!(
-                    name.as_str(),
-                    "caption" | "colgroup" | "tbody" | "tfoot" | "thead"
-                ) =>
+            TokenRef::StartTag { name, .. }
+                if matches!(name, "caption" | "colgroup" | "tbody" | "tfoot" | "thead") =>
             {
                 self.template_modes.pop();
                 self.template_modes.push(InsertionMode::InTable);
                 self.mode = InsertionMode::InTable;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag { ref name, .. } if name == "col" => {
+            TokenRef::StartTag { name, .. } if name == "col" => {
                 self.template_modes.pop();
                 self.template_modes.push(InsertionMode::InColumnGroup);
                 self.mode = InsertionMode::InColumnGroup;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag { ref name, .. } if name == "tr" => {
+            TokenRef::StartTag { name, .. } if name == "tr" => {
                 self.template_modes.pop();
                 self.template_modes.push(InsertionMode::InTableBody);
                 self.mode = InsertionMode::InTableBody;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag { ref name, .. } if matches!(name.as_str(), "td" | "th") => {
+            TokenRef::StartTag { name, .. } if matches!(name, "td" | "th") => {
                 self.template_modes.pop();
                 self.template_modes.push(InsertionMode::InRow);
                 self.mode = InsertionMode::InRow;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::StartTag { .. } => {
+            TokenRef::StartTag { .. } => {
                 self.template_modes.pop();
                 self.template_modes.push(InsertionMode::InBody);
                 self.mode = InsertionMode::InBody;
-                self.process_token(token, tokenizer);
+                self.process_token_ref(token, ctrl);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 if self
                     .open_elements
                     .iter()
@@ -2746,7 +2590,7 @@ impl TreeBuilder {
                     self.clear_active_formatting_to_marker();
                     self.template_modes.pop();
                     self.reset_insertion_mode();
-                    self.process_token(Token::EndOfFile, tokenizer);
+                    self.process_token_ref(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
@@ -2755,21 +2599,19 @@ impl TreeBuilder {
         }
     }
 
-    fn handle_in_frameset(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_in_frameset(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => self.insert_text(c),
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::StartTag { ref name, .. } if name == "html" => {
-                self.handle_in_body(token, tokenizer);
+            TokenRef::Character(c) if is_whitespace(c) => self.insert_text(c),
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::StartTag { name, .. } if name == "html" => {
+                self.handle_in_body(token, ctrl);
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "frameset" => {
-                self.insert_element("frameset", attributes.clone());
+                self.insert_element("frameset", std::mem::take(attributes));
             }
-            Token::EndTag { ref name, .. } if name == "frameset" => {
+            TokenRef::EndTag { name } if name == "frameset" => {
                 if self.current_tag_name() != Some("html") {
                     self.open_elements.pop();
                     if !self.is_fragment && self.current_tag_name() != Some("frameset") {
@@ -2777,29 +2619,25 @@ impl TreeBuilder {
                     }
                 }
             }
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "frame" => {
-                self.insert_element("frame", attributes.clone());
+                self.insert_element("frame", std::mem::take(attributes));
                 self.open_elements.pop();
             }
-            Token::StartTag { ref name, .. } if name == "noframes" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::StartTag { name, .. } if name == "noframes" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 if !self.template_modes.is_empty() {
-                    self.handle_in_template(Token::EndOfFile, tokenizer);
+                    self.handle_in_template(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
                 let has_template = self
                     .open_elements
@@ -2823,31 +2661,29 @@ impl TreeBuilder {
         }
     }
 
-    fn handle_after_frameset(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_after_frameset(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => self.insert_text(c),
-            Token::Comment(text) => self.insert_comment(text, None),
-            Token::StartTag { ref name, .. } if name == "html" => {
-                self.handle_in_body(token, tokenizer);
+            TokenRef::Character(c) if is_whitespace(c) => self.insert_text(c),
+            TokenRef::Comment(text) => self.insert_comment(text, None),
+            TokenRef::StartTag { name, .. } if name == "html" => {
+                self.handle_in_body(token, ctrl);
             }
-            Token::EndTag { ref name, .. } if name == "html" => {
+            TokenRef::EndTag { name } if name == "html" => {
                 self.mode = InsertionMode::AfterAfterFrameset;
             }
-            Token::StartTag { ref name, .. } if name == "noframes" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::StartTag { name, .. } if name == "noframes" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 if !self.template_modes.is_empty() {
-                    self.handle_in_template(Token::EndOfFile, tokenizer);
+                    self.handle_in_template(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
                 let has_template = self
                     .open_elements
@@ -2871,33 +2707,31 @@ impl TreeBuilder {
         }
     }
 
-    fn handle_after_after_frameset(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_after_after_frameset(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Comment(text) => {
+            TokenRef::Comment(text) => {
                 let root = self.document.root;
                 self.insert_comment(text, Some(root));
             }
-            Token::Character(c) if is_whitespace(c) => {
-                self.handle_in_body(Token::Character(c), tokenizer);
+            TokenRef::Character(c) if is_whitespace(c) => {
+                self.handle_in_body(TokenRef::Character(c), ctrl);
             }
-            Token::StartTag { ref name, .. } if name == "html" => {
-                self.handle_in_body(token, tokenizer);
+            TokenRef::StartTag { name, .. } if name == "html" => {
+                self.handle_in_body(token, ctrl);
             }
-            Token::StartTag { ref name, .. } if name == "noframes" => {
-                self.handle_in_head(token, tokenizer);
+            TokenRef::StartTag { name, .. } if name == "noframes" => {
+                self.handle_in_head(token, ctrl);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 if !self.template_modes.is_empty() {
-                    self.handle_in_template(Token::EndOfFile, tokenizer);
+                    self.handle_in_template(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
                 let has_template = self
                     .open_elements
@@ -2921,30 +2755,28 @@ impl TreeBuilder {
         }
     }
 
-    fn handle_after_body(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_after_body(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Character(c) if is_whitespace(c) => {
-                self.handle_in_body(Token::Character(c), tokenizer);
+            TokenRef::Character(c) if is_whitespace(c) => {
+                self.handle_in_body(TokenRef::Character(c), ctrl);
             }
-            Token::Comment(text) => {
+            TokenRef::Comment(text) => {
                 let html_id = self.open_elements.first().copied();
                 self.insert_comment(text, html_id);
             }
-            Token::EndTag { ref name, .. } if name == "html" => {
+            TokenRef::EndTag { name } if name == "html" => {
                 self.mode = InsertionMode::AfterAfterBody;
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 if !self.template_modes.is_empty() {
-                    self.handle_in_template(Token::EndOfFile, tokenizer);
+                    self.handle_in_template(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
                 let has_template = self
                     .open_elements
@@ -2966,14 +2798,14 @@ impl TreeBuilder {
             }
             other => {
                 self.mode = InsertionMode::InBody;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
     }
 
-    fn handle_after_after_body(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+    fn handle_after_after_body(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
         match token {
-            Token::Comment(text) => {
+            TokenRef::Comment(text) => {
                 let target = if self.is_fragment {
                     self.open_elements.first().copied()
                 } else {
@@ -2981,21 +2813,19 @@ impl TreeBuilder {
                 };
                 self.insert_comment(text, target);
             }
-            Token::Character(c) if is_whitespace(c) => {
-                self.handle_in_body(Token::Character(c), tokenizer);
+            TokenRef::Character(c) if is_whitespace(c) => {
+                self.handle_in_body(TokenRef::Character(c), ctrl);
             }
-            Token::EndOfFile => {
+            TokenRef::EndOfFile => {
                 if !self.template_modes.is_empty() {
-                    self.handle_in_template(Token::EndOfFile, tokenizer);
+                    self.handle_in_template(TokenRef::EndOfFile, ctrl);
                 } else {
                     self.open_elements.clear();
                 }
             }
 
-            Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+            TokenRef::StartTag {
+                name, attributes, ..
             } if name == "html" => {
                 let has_template = self
                     .open_elements
@@ -3017,9 +2847,19 @@ impl TreeBuilder {
             }
             other => {
                 self.mode = InsertionMode::InBody;
-                self.process_token(other, tokenizer);
+                self.process_token_ref(other, ctrl);
             }
         }
+    }
+}
+
+impl TokenSink for TreeBuilder {
+    #[inline]
+    fn process_token(&mut self, token: TokenRef<'_>, ctrl: &mut TokenizerControl) {
+        self.process_token_ref(token, ctrl);
+        ctrl.allow_cdata = self
+            .adjusted_current_node_ns()
+            .is_some_and(|ns| ns != Namespace::Html);
     }
 }
 
