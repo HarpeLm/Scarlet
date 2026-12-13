@@ -320,6 +320,23 @@ impl JsLexer {
                 raw.push(d);
             }
         }
+        if matches!(self.peek(0), Some('e') | Some('E')) {
+            let off = if matches!(self.peek(1), Some('+') | Some('-')) {
+                2
+            } else {
+                1
+            };
+            if self.peek(off).is_some_and(|c| c.is_ascii_digit()) {
+                raw.push(self.consume().unwrap());
+                if matches!(self.peek(0), Some('+') | Some('-')) {
+                    raw.push(self.consume().unwrap());
+                }
+                while let Some(d) = self.peek(0).filter(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                    raw.push(d);
+                }
+            }
+        }
         let val = raw
             .parse::<f64>()
             .map_err(|_| format!("nombre invalide: {raw}"))?;
