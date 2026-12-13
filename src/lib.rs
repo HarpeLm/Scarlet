@@ -3,6 +3,7 @@ pub mod dom;
 pub mod encoding;
 pub mod entities;
 pub mod input;
+pub mod js;
 pub mod layout;
 pub mod paint;
 pub mod tokenizer;
