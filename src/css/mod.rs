@@ -5,20 +5,23 @@ pub mod style;
 pub mod tokenizer;
 
 pub use cascade::{
-    StyledTree, Viewport, compute_styles, compute_styles_with_sheets, ua_stylesheet,
+    StyleContext, StyledTree, Viewport, compute_styles, compute_styles_with_context,
+    compute_styles_with_sheets, ua_stylesheet,
 };
 pub use parser::{
     AtRule, AtRuleBlock, Color, CssRule, CssValue, Declaration, DocumentStyles, LengthUnit,
     StyleRule, Stylesheet, extract_document_styles, parse_inline_style, parse_stylesheet,
 };
 pub use selector::{
-    AttrOperator, Combinator, ComplexSelector, CompoundSelector, NthPattern, PseudoClass,
-    PseudoElement, SelectorList, SelectorParseError, SimpleSelector, Specificity,
+    AttrOperator, Combinator, ComplexSelector, CompoundSelector, InteractionState, NthPattern,
+    PseudoClass, PseudoElement, SelectorList, SelectorParseError, SimpleSelector, Specificity,
     parse_selector_list, parse_selector_str,
 };
 pub use style::{
-    AlignItems, BorderEdges, BorderSide, BorderStyle, BoxSizing, ComputedStyle, Dimension, Display,
-    EdgeSizes, FlexDirection, FlexWrap, FontStyle, FontWeight, GridTrack, JustifyContent, Overflow,
-    Position, TextAlign, TextDecoration, Visibility,
+    AlignItems, AnimationSpec, BackgroundImage, BorderEdges, BorderSide, BorderStyle, BoxShadow,
+    BoxSizing, ComputedStyle, Cursor, Dimension, Display, EdgeSizes, FlexDirection, FlexWrap,
+    FontFaceRule, FontStyle, FontWeight, GridPlacement, GridTrack, JustifyContent, KeyframesRule,
+    Overflow, Position, TextAlign, TextDecoration, TextTransform, TransformOp, TransitionSpec,
+    Visibility, WhiteSpace,
 };
 pub use tokenizer::{CssToken, CssTokenizer};
