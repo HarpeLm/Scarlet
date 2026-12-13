@@ -1382,7 +1382,16 @@ impl TreeBuilder {
                 ..
             } if matches!(
                 name.as_str(),
-                "title" | "style" | "script" | "link" | "meta" | "template"
+                "base"
+                    | "basefont"
+                    | "bgsound"
+                    | "link"
+                    | "meta"
+                    | "noframes"
+                    | "script"
+                    | "style"
+                    | "template"
+                    | "title"
             ) =>
             {
                 self.handle_in_head(
@@ -2293,7 +2302,15 @@ impl TreeBuilder {
             Token::StartTag { ref name, .. }
                 if matches!(
                     name.as_str(),
-                    "td" | "th" | "tr" | "tbody" | "thead" | "tfoot"
+                    "caption"
+                        | "col"
+                        | "colgroup"
+                        | "tbody"
+                        | "td"
+                        | "tfoot"
+                        | "th"
+                        | "thead"
+                        | "tr"
                 ) =>
             {
                 if self.has_in_table_scope("td") || self.has_in_table_scope("th") {
