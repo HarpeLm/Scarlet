@@ -1,10 +1,12 @@
+use std::borrow::Cow;
+
 /// Flux d'entrée UTF-8 normalisé et streamable selon la spécification WHATWG HTML5.
 ///
-/// Stocke les octets UTF-8 directement dans un `String` (4× plus compact qu'un `Vec<char>`),
-/// utilise un fast-path sans copie lorsqu'aucun `\r` n'est présent, et supporte
-/// l'alimentation incrémentale par chunks (`push_str` / `finish`).
-pub struct InputStream {
-    buf: String,
+/// Emprunte directement `&'a str` sans copie ni allocation lorsque l'entrée ne contient
+/// aucun `\r` (`Cow::Borrowed`), et utilise NEON (16 octets/cycle sur ARM64) ou SWAR
+/// (8 octets/cycle) pour scanner les blocs ASCII.
+pub struct InputStream<'a> {
+    buf: Cow<'a, str>,
     pos: usize,
     pub line: usize,
     pub col: usize,
@@ -16,19 +18,32 @@ pub struct InputStream {
     finished: bool,
 }
 
-impl InputStream {
-    /// Crée un `InputStream` complet depuis une chaîne UTF-8.
-    pub fn new(input: &str) -> Self {
-        let mut s = Self::new_streaming();
+impl<'a> InputStream<'a> {
+    /// Crée un `InputStream` complet depuis une chaîne UTF-8 (zéro copie si aucun `\r`).
+    pub fn new(input: &'a str) -> Self {
+        if !input.as_bytes().contains(&b'\r') {
+            return Self {
+                buf: Cow::Borrowed(input),
+                pos: 0,
+                line: 1,
+                col: 1,
+                last_char_len: 0,
+                prev_line: 1,
+                prev_col: 1,
+                last_was_eof: false,
+                pending_cr: false,
+                finished: true,
+            };
+        }
+        let mut s = Self::new_owned();
         s.push_str(input);
         s.finish();
         s
     }
 
-    /// Crée un `InputStream` prêt à recevoir des chunks via `push_str`.
-    pub fn new_streaming() -> Self {
+    fn new_owned() -> Self {
         Self {
-            buf: String::new(),
+            buf: Cow::Owned(String::new()),
             pos: 0,
             line: 1,
             col: 1,
@@ -41,29 +56,48 @@ impl InputStream {
         }
     }
 
+    /// Retourne la tranche interne complète.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.buf
+    }
+}
+
+impl InputStream<'static> {
+    /// Crée un `InputStream` prêt à recevoir des chunks via `push_str`.
+    pub fn new_streaming() -> Self {
+        Self::new_owned()
+    }
+
     /// Crée un `InputStream` depuis des octets bruts (remplacement lossy des séquences invalides par `U+FFFD`).
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let text = String::from_utf8_lossy(bytes);
-        Self::new(&text)
+        let mut s = Self::new_owned();
+        s.push_str(&text);
+        s.finish();
+        s
     }
+}
 
+impl<'a> InputStream<'a> {
     /// Ajoute un chunk UTF-8 au flux en normalisant `\r\n` et `\r` -> `\n` à la volée.
     pub fn push_str(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
+        let buf = self.buf.to_mut();
         let bytes = chunk.as_bytes();
         // Fast-path : aucun '\r' dans le chunk et pas de '\r' en attente.
         if !self.pending_cr && !bytes.contains(&b'\r') {
-            self.buf.push_str(chunk);
+            buf.push_str(chunk);
             return;
         }
 
-        self.buf.reserve(chunk.len());
+        buf.reserve(chunk.len());
         let mut i = 0;
         if self.pending_cr {
             self.pending_cr = false;
-            self.buf.push('\n');
+            buf.push('\n');
             if bytes[0] == b'\n' {
                 i = 1;
             }
@@ -72,7 +106,7 @@ impl InputStream {
         while i < bytes.len() {
             if bytes[i] == b'\r' {
                 if i + 1 < bytes.len() {
-                    self.buf.push('\n');
+                    buf.push('\n');
                     i += if bytes[i + 1] == b'\n' { 2 } else { 1 };
                 } else {
                     self.pending_cr = true;
@@ -83,7 +117,7 @@ impl InputStream {
                 while i < bytes.len() && bytes[i] != b'\r' {
                     i += 1;
                 }
-                self.buf.push_str(&chunk[start..i]);
+                buf.push_str(&chunk[start..i]);
             }
         }
     }
@@ -92,7 +126,7 @@ impl InputStream {
     pub fn finish(&mut self) {
         if self.pending_cr {
             self.pending_cr = false;
-            self.buf.push('\n');
+            self.buf.to_mut().push('\n');
         }
         self.finished = true;
     }
@@ -102,7 +136,7 @@ impl InputStream {
         self.finished
     }
 
-    /// Indique s'il reste des données à lire ou si un nouveau chunk est attendu.
+    /// Indique s'il reste des données à lire.
     pub fn has_pending_data(&self) -> bool {
         self.pos < self.buf.len()
     }
@@ -144,21 +178,49 @@ impl InputStream {
         }
     }
 
-    /// Fast-path SWAR (8 octets en parallèle) : retourne la longueur d'un préfixe ASCII
-    /// pur ne contenant ni `<`, ni `&`, ni `\0`, ni `\n` (pour le scan rapide).
+    /// Fast-path vectoriel (NEON 16 octets sur ARM64, SWAR 8 octets ailleurs) :
+    /// retourne la longueur d'un préfixe ASCII pur sans `<`, `&`, `\0`, `\n`.
+    #[inline]
     pub fn scan_plain_ascii_len(&self) -> usize {
         let bytes = &self.buf.as_bytes()[self.pos..];
         let mut i = 0;
 
-        // Traitement par mots de 8 octets (SWAR) tant que tout est ASCII >= 0x20.
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON est garanti présent sur tous les CPU aarch64 (Apple Silicon / ARMv8).
+            // Les lectures de 16 octets restent strictement dans `i + 16 <= bytes.len()`.
+            unsafe {
+                use std::arch::aarch64::*;
+                let msb_mask = vdupq_n_u8(0x80);
+                let lt = vdupq_n_u8(b'<');
+                let amp = vdupq_n_u8(b'&');
+                let nul = vdupq_n_u8(0);
+                let lf = vdupq_n_u8(b'\n');
+
+                while i + 16 <= bytes.len() {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    let non_ascii = vtstq_u8(v, msb_mask);
+                    let is_lt = vceqq_u8(v, lt);
+                    let is_amp = vceqq_u8(v, amp);
+                    let is_nul = vceqq_u8(v, nul);
+                    let is_lf = vceqq_u8(v, lf);
+                    let any = vorrq_u8(
+                        vorrq_u8(non_ascii, vorrq_u8(is_lt, is_amp)),
+                        vorrq_u8(is_nul, is_lf),
+                    );
+                    if vmaxvq_u8(any) != 0 {
+                        break;
+                    }
+                    i += 16;
+                }
+            }
+        }
+
+        // Traitement SWAR 8 octets pour la queue (ou architectures non-aarch64).
         while i + 8 <= bytes.len() {
             let chunk = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-            // Détecte tout octet >= 0x80 (non-ASCII)
-            if (chunk & 0x8080_8080_8080_8080) != 0 {
-                break;
-            }
-            // Détecte '<' (0x3C), '&' (0x26), '\0' (0x00), '\n' (0x0A)
-            if has_zero_byte(chunk ^ 0x3C3C_3C3C_3C3C_3C3C)
+            if (chunk & 0x8080_8080_8080_8080) != 0
+                || has_zero_byte(chunk ^ 0x3C3C_3C3C_3C3C_3C3C)
                 || has_zero_byte(chunk ^ 0x2626_2626_2626_2626)
                 || has_zero_byte(chunk)
                 || has_zero_byte(chunk ^ 0x0A0A_0A0A_0A0A_0A0A)
@@ -202,8 +264,7 @@ impl InputStream {
         Some((start, self.pos))
     }
 
-    /// Consomme d'un bloc un run ASCII pur (sans `<`, `&`, `\0`, `\n`, ni non-ASCII)
-    /// en utilisant le scan SWAR 8 octets.
+    /// Consomme d'un bloc un run ASCII pur en retournant une tranche empruntée.
     #[inline]
     pub fn consume_plain_ascii_run(&mut self) -> Option<&str> {
         let (start, end) = self.consume_plain_ascii_run_range()?;
@@ -365,17 +426,20 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_chunks_cr_lf_et_swar() {
+    fn test_streaming_chunks_cr_lf_et_simd() {
         let mut stream = InputStream::new_streaming();
-        stream.push_str("Bonjour tout le monde\r");
+        stream.push_str("Bonjour tout le monde avec beaucoup de texte ASCII\r");
         stream.push_str("\nSuite<p>");
         stream.finish();
 
-        assert_eq!(stream.scan_plain_ascii_len(), 21); // "Bonjour tout le monde"
+        assert_eq!(stream.scan_plain_ascii_len(), 50);
         let mut collected = String::new();
         while let Some(c) = stream.consume() {
             collected.push(c);
         }
-        assert_eq!(collected, "Bonjour tout le monde\nSuite<p>");
+        assert_eq!(
+            collected,
+            "Bonjour tout le monde avec beaucoup de texte ASCII\nSuite<p>"
+        );
     }
 }
