@@ -178,10 +178,16 @@ impl InputStream {
         i
     }
 
-    /// Consomme d'un bloc un run ASCII pur (sans `<`, `&`, `\0`, `\n`, ni non-ASCII)
-    /// en utilisant le scan SWAR 8 octets.
+    /// Retourne une tranche du buffer interne par offsets d'octets.
     #[inline]
-    pub fn consume_plain_ascii_run(&mut self) -> Option<&str> {
+    pub fn slice(&self, start: usize, end: usize) -> &str {
+        &self.buf[start..end]
+    }
+
+    /// Consomme d'un bloc un run ASCII pur (sans `<`, `&`, `\0`, `\n`, ni non-ASCII)
+    /// en retournant la plage d'octets `(start, end)` dans le buffer (zéro allocation).
+    #[inline]
+    pub fn consume_plain_ascii_run_range(&mut self) -> Option<(usize, usize)> {
         let len = self.scan_plain_ascii_len();
         if len <= 1 {
             return None;
@@ -193,7 +199,15 @@ impl InputStream {
         self.col += len;
         self.last_char_len = 1;
         self.last_was_eof = false;
-        Some(&self.buf[start..self.pos])
+        Some((start, self.pos))
+    }
+
+    /// Consomme d'un bloc un run ASCII pur (sans `<`, `&`, `\0`, `\n`, ni non-ASCII)
+    /// en utilisant le scan SWAR 8 octets.
+    #[inline]
+    pub fn consume_plain_ascii_run(&mut self) -> Option<&str> {
+        let (start, end) = self.consume_plain_ascii_run_range()?;
+        Some(&self.buf[start..end])
     }
 
     /// Consomme une tranche ASCII contiguë de nom de balise (tout en minuscules).
