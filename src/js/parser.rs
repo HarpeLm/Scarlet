@@ -128,30 +128,219 @@ impl JsParser {
 
     fn parse_var_decl(&mut self, kind: VarKind) -> Result<Stmt, String> {
         self.advance();
-        let name = self.expect_ident()?;
-        let init = if matches!(self.peek(), JsToken::Eq) {
-            self.advance();
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
+        let mut stmts = Vec::new();
+        loop {
+            match self.peek() {
+                JsToken::LBracket => {
+                    self.advance();
+                    let mut names = Vec::new();
+                    while !matches!(self.peek(), JsToken::RBracket | JsToken::Eof) {
+                        if matches!(self.peek(), JsToken::Comma) {
+                            names.push(None);
+                            self.advance();
+                            continue;
+                        }
+                        names.push(Some(self.expect_ident()?));
+                        if matches!(self.peek(), JsToken::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&JsToken::RBracket)?;
+                    self.expect(&JsToken::Eq)?;
+                    let init_expr = self.parse_assignment()?;
+                    let tmp = format!("__destr_{}", self.pos);
+                    stmts.push(Stmt::VarDecl {
+                        kind,
+                        name: tmp.clone(),
+                        init: Some(init_expr),
+                    });
+                    for (idx, opt_name) in names.into_iter().enumerate() {
+                        if let Some(n) = opt_name {
+                            stmts.push(Stmt::VarDecl {
+                                kind,
+                                name: n,
+                                init: Some(Expr::Member {
+                                    object: Box::new(Expr::Ident(tmp.clone())),
+                                    property: Box::new(Expr::Number(idx as f64)),
+                                    computed: true,
+                                }),
+                            });
+                        }
+                    }
+                }
+                JsToken::LBrace => {
+                    self.advance();
+                    let mut names = Vec::new();
+                    while !matches!(self.peek(), JsToken::RBrace | JsToken::Eof) {
+                        let key = self.expect_ident()?;
+                        let binding = if matches!(self.peek(), JsToken::Colon) {
+                            self.advance();
+                            self.expect_ident()?
+                        } else {
+                            key.clone()
+                        };
+                        names.push((key, binding));
+                        if matches!(self.peek(), JsToken::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&JsToken::RBrace)?;
+                    self.expect(&JsToken::Eq)?;
+                    let init_expr = self.parse_assignment()?;
+                    let tmp = format!("__destr_{}", self.pos);
+                    stmts.push(Stmt::VarDecl {
+                        kind,
+                        name: tmp.clone(),
+                        init: Some(init_expr),
+                    });
+                    for (key, binding) in names {
+                        stmts.push(Stmt::VarDecl {
+                            kind,
+                            name: binding,
+                            init: Some(Expr::Member {
+                                object: Box::new(Expr::Ident(tmp.clone())),
+                                property: Box::new(Expr::String(key)),
+                                computed: false,
+                            }),
+                        });
+                    }
+                }
+                _ => {
+                    let name = self.expect_ident()?;
+                    let init = if matches!(self.peek(), JsToken::Eq) {
+                        self.advance();
+                        Some(self.parse_assignment()?)
+                    } else {
+                        None
+                    };
+                    stmts.push(Stmt::VarDecl { kind, name, init });
+                }
+            }
+
+            if matches!(self.peek(), JsToken::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
         self.consume_semicolon_optional();
-        Ok(Stmt::VarDecl { kind, name, init })
+        if stmts.len() == 1 {
+            Ok(stmts.pop().unwrap())
+        } else {
+            Ok(Stmt::Block(stmts))
+        }
     }
 
     fn parse_function_decl(&mut self) -> Result<Stmt, String> {
         self.expect(&JsToken::Function)?;
+        if matches!(self.peek(), JsToken::Star) {
+            self.advance();
+        }
         let name = self.expect_ident()?;
-        let params = self.parse_params()?;
-        let body = self.parse_block()?;
+        let (params, mut prelude) = self.parse_params()?;
+        let mut body = self.parse_block()?;
+        if !prelude.is_empty() {
+            prelude.append(&mut body);
+            body = prelude;
+        }
         Ok(Stmt::FunctionDecl { name, params, body })
     }
 
-    fn parse_params(&mut self) -> Result<Vec<String>, String> {
+    fn parse_params(&mut self) -> Result<(Vec<String>, Vec<Stmt>), String> {
         self.expect(&JsToken::LParen)?;
         let mut params = Vec::new();
+        let mut prelude = Vec::new();
         while !matches!(self.peek(), JsToken::RParen | JsToken::Eof) {
-            params.push(self.expect_ident()?);
+            let p_name = match self.peek() {
+                JsToken::LBracket => {
+                    self.advance();
+                    let mut items = Vec::new();
+                    while !matches!(self.peek(), JsToken::RBracket | JsToken::Eof) {
+                        if matches!(self.peek(), JsToken::Comma) {
+                            items.push(None);
+                            self.advance();
+                            continue;
+                        }
+                        items.push(Some(self.expect_ident()?));
+                        if matches!(self.peek(), JsToken::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&JsToken::RBracket)?;
+                    let tmp = format!("__param_{}", params.len());
+                    for (idx, opt_n) in items.into_iter().enumerate() {
+                        if let Some(n) = opt_n {
+                            prelude.push(Stmt::VarDecl {
+                                kind: VarKind::Let,
+                                name: n,
+                                init: Some(Expr::Member {
+                                    object: Box::new(Expr::Ident(tmp.clone())),
+                                    property: Box::new(Expr::Number(idx as f64)),
+                                    computed: true,
+                                }),
+                            });
+                        }
+                    }
+                    tmp
+                }
+                JsToken::LBrace => {
+                    self.advance();
+                    let mut keys = Vec::new();
+                    while !matches!(self.peek(), JsToken::RBrace | JsToken::Eof) {
+                        let key = self.expect_ident()?;
+                        let binding = if matches!(self.peek(), JsToken::Colon) {
+                            self.advance();
+                            self.expect_ident()?
+                        } else {
+                            key.clone()
+                        };
+                        keys.push((key, binding));
+                        if matches!(self.peek(), JsToken::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&JsToken::RBrace)?;
+                    let tmp = format!("__param_{}", params.len());
+                    for (key, binding) in keys {
+                        prelude.push(Stmt::VarDecl {
+                            kind: VarKind::Let,
+                            name: binding,
+                            init: Some(Expr::Member {
+                                object: Box::new(Expr::Ident(tmp.clone())),
+                                property: Box::new(Expr::String(key)),
+                                computed: false,
+                            }),
+                        });
+                    }
+                    tmp
+                }
+                _ => self.expect_ident()?,
+            };
+            if matches!(self.peek(), JsToken::Eq) {
+                self.advance();
+                let default_expr = self.parse_assignment()?;
+                prelude.push(Stmt::If {
+                    cond: Expr::Binary {
+                        op: BinaryOp::StrictEq,
+                        left: Box::new(Expr::Ident(p_name.clone())),
+                        right: Box::new(Expr::Undefined),
+                    },
+                    then_branch: Box::new(Stmt::Expr(Expr::Assign {
+                        name: p_name.clone(),
+                        value: Box::new(default_expr),
+                    })),
+                    else_branch: None,
+                });
+            }
+            params.push(p_name);
             if matches!(self.peek(), JsToken::Comma) {
                 self.advance();
             } else {
@@ -159,7 +348,7 @@ impl JsParser {
             }
         }
         self.expect(&JsToken::RParen)?;
-        Ok(params)
+        Ok((params, prelude))
     }
 
     fn parse_if(&mut self) -> Result<Stmt, String> {
@@ -518,6 +707,13 @@ impl JsParser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek() {
+            JsToken::Plus => {
+                self.advance();
+                Ok(Expr::Unary {
+                    op: UnaryOp::Plus,
+                    expr: Box::new(self.parse_unary()?),
+                })
+            }
             JsToken::Minus => {
                 self.advance();
                 Ok(Expr::Unary {
@@ -631,7 +827,12 @@ impl JsParser {
             JsToken::LBracket => {
                 let mut items = Vec::new();
                 while !matches!(self.peek(), JsToken::RBracket | JsToken::Eof) {
-                    items.push(self.parse_expr()?);
+                    if matches!(self.peek(), JsToken::Comma) {
+                        items.push(Expr::Undefined);
+                        self.advance();
+                        continue;
+                    }
+                    items.push(self.parse_assignment()?);
                     if matches!(self.peek(), JsToken::Comma) {
                         self.advance();
                     } else {
@@ -646,10 +847,42 @@ impl JsParser {
                 while !matches!(self.peek(), JsToken::RBrace | JsToken::Eof) {
                     let key = match self.advance() {
                         JsToken::Ident(k) | JsToken::String(k) => k,
+                        JsToken::Number(n) => {
+                            if n.fract() == 0.0 {
+                                format!("{}", n as i64)
+                            } else {
+                                n.to_string()
+                            }
+                        }
+                        JsToken::True => "true".to_string(),
+                        JsToken::False => "false".to_string(),
+                        JsToken::Null => "null".to_string(),
+                        JsToken::Undefined => "undefined".to_string(),
+                        JsToken::Return => "return".to_string(),
+                        JsToken::If => "if".to_string(),
+                        JsToken::Else => "else".to_string(),
+                        JsToken::For => "for".to_string(),
+                        JsToken::While => "while".to_string(),
+                        JsToken::Let => "let".to_string(),
+                        JsToken::Const => "const".to_string(),
+                        JsToken::Var => "var".to_string(),
+                        JsToken::Function => "function".to_string(),
+                        JsToken::Typeof => "typeof".to_string(),
+                        JsToken::New => "new".to_string(),
+                        JsToken::Try => "try".to_string(),
+                        JsToken::Catch => "catch".to_string(),
+                        JsToken::Throw => "throw".to_string(),
+                        JsToken::Break => "break".to_string(),
+                        JsToken::Continue => "continue".to_string(),
+                        JsToken::Of => "of".to_string(),
                         other => return Err(format!("clé d'objet attendue, trouvé {other:?}")),
                     };
-                    self.expect(&JsToken::Colon)?;
-                    let val = self.parse_expr()?;
+                    let val = if matches!(self.peek(), JsToken::Colon) {
+                        self.advance();
+                        self.parse_assignment()?
+                    } else {
+                        Expr::Ident(key.clone())
+                    };
                     entries.push((key, val));
                     if matches!(self.peek(), JsToken::Comma) {
                         self.advance();
@@ -661,13 +894,20 @@ impl JsParser {
                 Ok(Expr::Object(entries))
             }
             JsToken::Function => {
+                if matches!(self.peek(), JsToken::Star) {
+                    self.advance();
+                }
                 let name = if matches!(self.peek(), JsToken::Ident(_)) {
                     Some(self.expect_ident()?)
                 } else {
                     None
                 };
-                let params = self.parse_params()?;
-                let body = self.parse_block()?;
+                let (params, mut prelude) = self.parse_params()?;
+                let mut body = self.parse_block()?;
+                if !prelude.is_empty() {
+                    prelude.append(&mut body);
+                    body = prelude;
+                }
                 Ok(Expr::Function { name, params, body })
             }
             other => Err(format!("expression inattendue: {other:?}")),
