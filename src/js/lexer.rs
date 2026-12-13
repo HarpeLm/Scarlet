@@ -28,6 +28,8 @@ pub enum JsToken {
     Throw,
     Typeof,
     New,
+    Instanceof,
+    In,
 
     // Ponctuation
     LParen,
@@ -39,6 +41,7 @@ pub enum JsToken {
     Semicolon,
     Comma,
     Dot,
+    DotDotDot,
     Colon,
     Question,
     Arrow, // =>
@@ -155,7 +158,14 @@ impl JsLexer {
             ']' => JsToken::RBracket,
             ';' => JsToken::Semicolon,
             ',' => JsToken::Comma,
-            '.' => JsToken::Dot,
+            '.' => {
+                if self.peek(0) == Some('.') && self.peek(1) == Some('.') {
+                    self.pos += 2;
+                    JsToken::DotDotDot
+                } else {
+                    JsToken::Dot
+                }
+            }
             ':' => JsToken::Colon,
             '?' => {
                 if self.peek(0) == Some('?') {
@@ -372,6 +382,8 @@ impl JsLexer {
             "throw" => JsToken::Throw,
             "typeof" => JsToken::Typeof,
             "new" => JsToken::New,
+            "instanceof" => JsToken::Instanceof,
+            "in" => JsToken::In,
             _ => JsToken::Ident(ident),
         }
     }
