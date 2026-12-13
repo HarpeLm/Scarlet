@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use crate::css::parser::Color;
+use crate::css::tokenizer::CssToken;
 
 /// Valeur de la propriété `display`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -8,6 +11,7 @@ pub enum Display {
     Block,
     InlineBlock,
     Flex,
+    Grid,
     None,
 }
 
@@ -21,13 +25,62 @@ pub enum Position {
     Fixed,
 }
 
-/// Dimension résolue ou automatique (`px`, `%`, `auto`).
+/// Valeur de `box-sizing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoxSizing {
+    #[default]
+    ContentBox,
+    BorderBox,
+}
+
+/// Valeur de `visibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+/// Valeur de `overflow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overflow {
+    #[default]
+    Visible,
+    Hidden,
+    Scroll,
+    Auto,
+}
+
+/// Valeur de `text-decoration`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextDecoration {
+    #[default]
+    None,
+    Underline,
+    LineThrough,
+}
+
+/// Piste CSS Grid (`px`, `%`, `fr`, `auto`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrack {
+    Auto,
+    Px(f64),
+    Percent(f64),
+    Fr(f64),
+}
+
+/// Dimension résolue ou automatique (`px`, `%`, `calc(% + px)`, `auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Dimension {
     #[default]
     Auto,
     Px(f64),
     Percent(f64),
+    Calc {
+        px: f64,
+        percent: f64,
+    },
 }
 
 /// Tailles sur les 4 côtés (`top`, `right`, `bottom`, `left`) en pixels.
@@ -167,7 +220,15 @@ pub struct ComputedStyle {
     // Affichage & positionnement
     pub display: Display,
     pub position: Position,
+    pub box_sizing: BoxSizing,
+    pub visibility: Visibility,
+    pub overflow: Overflow,
+    pub opacity: f64,
     pub z_index: Option<i32>,
+    pub top: Dimension,
+    pub right: Dimension,
+    pub bottom: Dimension,
+    pub left: Dimension,
 
     // Box Model
     pub width: Dimension,
@@ -179,6 +240,7 @@ pub struct ComputedStyle {
     pub margin: EdgeSizes,
     pub padding: EdgeSizes,
     pub border: BorderEdges,
+    pub border_radius: [f64; 4],
 
     // Typographie & couleurs (héritables sauf background_color)
     pub color: Color,
@@ -186,15 +248,30 @@ pub struct ComputedStyle {
     pub font_size: f64,
     pub font_weight: FontWeight,
     pub font_style: FontStyle,
+    pub font_family: String,
     pub line_height: f64,
     pub text_align: TextAlign,
+    pub text_decoration: TextDecoration,
 
     // Flexbox
     pub flex_direction: FlexDirection,
     pub justify_content: JustifyContent,
     pub align_items: AlignItems,
     pub flex_wrap: FlexWrap,
+    pub flex_grow: f64,
+    pub flex_shrink: f64,
+    pub flex_basis: Dimension,
     pub gap: f64,
+
+    // CSS Grid
+    pub grid_template_columns: Vec<GridTrack>,
+    pub grid_template_rows: Vec<GridTrack>,
+    pub row_gap: f64,
+    pub column_gap: f64,
+
+    // Pseudo-éléments & Custom Properties (`--var`)
+    pub content: Option<String>,
+    pub custom_properties: HashMap<String, Vec<CssToken>>,
 }
 
 impl Default for ComputedStyle {
@@ -209,7 +286,15 @@ impl ComputedStyle {
         Self {
             display: Display::Inline,
             position: Position::Static,
+            box_sizing: BoxSizing::ContentBox,
+            visibility: Visibility::Visible,
+            overflow: Overflow::Visible,
+            opacity: 1.0,
             z_index: None,
+            top: Dimension::Auto,
+            right: Dimension::Auto,
+            bottom: Dimension::Auto,
+            left: Dimension::Auto,
             width: Dimension::Auto,
             height: Dimension::Auto,
             min_width: Dimension::Auto,
@@ -219,18 +304,30 @@ impl ComputedStyle {
             margin: EdgeSizes::ZERO,
             padding: EdgeSizes::ZERO,
             border: BorderEdges::default(),
+            border_radius: [0.0; 4],
             color: Color::rgb(0, 0, 0),
             background_color: Color::rgba(0, 0, 0, 0),
             font_size: 16.0,
             font_weight: FontWeight::NORMAL,
             font_style: FontStyle::Normal,
+            font_family: "sans-serif".to_string(),
             line_height: 19.2, // 1.2 * 16px
             text_align: TextAlign::Left,
+            text_decoration: TextDecoration::None,
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::FlexStart,
             align_items: AlignItems::Stretch,
             flex_wrap: FlexWrap::Nowrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Dimension::Auto,
             gap: 0.0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            row_gap: 0.0,
+            column_gap: 0.0,
+            content: None,
+            custom_properties: HashMap::new(),
         }
     }
 
@@ -238,11 +335,14 @@ impl ComputedStyle {
     pub fn inherit_from(parent: &Self) -> Self {
         let mut style = Self::initial();
         style.color = parent.color;
+        style.visibility = parent.visibility;
         style.font_size = parent.font_size;
         style.font_weight = parent.font_weight;
         style.font_style = parent.font_style;
+        style.font_family = parent.font_family.clone();
         style.line_height = parent.line_height;
         style.text_align = parent.text_align;
+        style.custom_properties = parent.custom_properties.clone();
         style
     }
 }
